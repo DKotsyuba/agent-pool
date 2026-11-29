@@ -4,6 +4,7 @@
 
 ## 0.4.3
 
+- Upgrade the Ed25519 signing dependencies to address RUSTSEC-2026-0620.
 - Suppress member publications after access ends, with an exception for the
   membership-ending notice.
 - Give new ordinary Bridge publications a configurable lifetime of 24 hours by default. Work-changing urgent notices have no expiry.
