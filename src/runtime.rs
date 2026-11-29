@@ -3739,6 +3739,30 @@ pub async fn serve(config_path: &Path) -> Result<(), Fault> {
     final_result
 }
 
+/// Negotiates new urgent publications and freezes the exact wire intent for all retries.
+async fn freeze_bridge_publication(
+    store: &SharedStore,
+    config: &Config,
+    effect: &Effect,
+) -> Result<(String, serde_json::Value), Fault> {
+    let mut params = integrations::publication(effect)?;
+    if params.urgent {
+        let id = effect.effect_id.clone();
+        params.urgent =
+            match stored(store, move |store| store.frozen_publication_urgency(&id)).await? {
+                Some(urgent) => urgent,
+                None => integrations::negotiate_urgent_publication(config.clone()).await,
+            };
+    }
+    let value = serde_json::to_value(params).map_err(|_| Fault::Internal)?;
+    let id = effect.effect_id.clone();
+    let producer = config.bridge_producer_id.clone();
+    stored(store, move |store| {
+        store.freeze_publication(&id, &producer, &value)
+    })
+    .await
+}
+
 /// Drives one bounded Bridge chat notice without delaying the owner outbox.
 async fn chat_notice_effect(
     store: &SharedStore,
@@ -3794,15 +3818,7 @@ async fn chat_notice_effect(
                 return Err(Fault::Internal);
             };
             *target = address;
-            let params = integrations::publication(&effect)?;
-            let value = serde_json::to_value(params).map_err(|_| Fault::Internal)?;
-            let id = effect.effect_id.clone();
-            let producer = config.bridge_producer_id.clone();
-            match stored(store, move |store| {
-                store.freeze_publication(&id, &producer, &value)
-            })
-            .await
-            {
+            match freeze_bridge_publication(store, config, &effect).await {
                 Err(Fault::Closed) => return settle(store, effect.effect_id, "cancelled").await,
                 result => result?,
             }
@@ -3853,15 +3869,7 @@ pub(crate) async fn effect(
             if !matches!(notice, crate::store::chat::Notice::Legacy) {
                 return chat_notice_effect(store, config, effect, notice).await;
             }
-            let params = integrations::publication(&effect)?;
-            let value = serde_json::to_value(params).map_err(|_| Fault::Internal)?;
-            let effect_id = effect.effect_id.clone();
-            let producer = config.bridge_producer_id.clone();
-            let (producer, value) = match stored(store, move |store| {
-                store.freeze_publication(&effect_id, &producer, &value)
-            })
-            .await
-            {
+            let (producer, value) = match freeze_bridge_publication(store, config, &effect).await {
                 Err(Fault::Closed) => return settle(store, effect.effect_id, "cancelled").await,
                 result => result?,
             };
@@ -4850,7 +4858,7 @@ async fn work(
             finish_dispatch(&id, outcome)?;
         }
         // One separate batch per tick, with concurrent two-second Run lookups
-        // and one short Bridge exchange per item (no provider work under a Store lock).
+        // and short Bridge exchanges (no provider work under a Store lock).
         // Fresh sends and status polls have separate budgets; sends are never starved.
         let due = stored(&store, |store| {
             crate::store::chat::due_notices(store, NOTICE_SENDS_PER_TICK, NOTICE_POLLS_PER_TICK)
@@ -11642,6 +11650,7 @@ mod tests {
             pool_id: "pool".into(),
             member_id: Some("member".into()),
             work: Work::Deliver {
+                urgent: false,
                 address: binding.actor.address.clone(),
                 scope: "final:member".into(),
                 text: String::new(),
@@ -13016,6 +13025,7 @@ mod tests {
             pool_id,
             member_id: None,
             work: Work::Deliver {
+                urgent: false,
                 address: "local/codex/main/owner".into(),
                 scope: "fixture".into(),
                 text: "Frozen text".into(),
@@ -13071,6 +13081,163 @@ mod tests {
             ),
             Err(Fault::Conflict)
         );
+        Ok(())
+    }
+
+    /// Older and newer producers receive the same negotiated request after an ack is lost and Pool reopens.
+    #[tokio::test]
+    async fn urgent_publication_negotiates_and_replays_exact_wire_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use bridge_sdk::bridge_protocol::*;
+        use serde_json::json;
+
+        for supported in [false, true] {
+            let ReplacementFixture {
+                _directory,
+                config,
+                store,
+                pool_id,
+                ..
+            } = replacement_fixture()?;
+            let registration = UnixListener::bind(&config.bridge_registration_socket)?;
+            let core = UnixListener::bind(&config.bridge_core_socket)?;
+            for path in [
+                &config.bridge_registration_socket,
+                &config.bridge_core_socket,
+            ] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::write(&config.bridge_credential_file, "fixture-producer-key")?;
+            fs::set_permissions(
+                &config.bridge_credential_file,
+                fs::Permissions::from_mode(0o600),
+            )?;
+
+            let effect = Effect {
+                effect_id: "urgent-effect".into(),
+                pool_id,
+                member_id: None,
+                work: Work::Deliver {
+                    address: "local/codex/main/owner".into(),
+                    scope: "fixture".into(),
+                    text: "Change assignment".into(),
+                    urgent: true,
+                },
+                state: "queued".into(),
+            };
+            let queued = effect.clone();
+            stored(&store, move |store| {
+                store.test_db().execute(
+                    "INSERT INTO effects(id,pool,state,data) VALUES(?1,?2,'queued',?3)",
+                    rusqlite::params![
+                        queued.effect_id,
+                        queued.pool_id,
+                        serde_json::to_string(&queued).map_err(|_| Fault::Internal)?
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?;
+            let peer = async {
+                let (mut adapter, _) = registration.accept().await?;
+                let request = decode_request(&integrations::read_frame(&mut adapter).await?)?;
+                assert!(matches!(request.operation, Operation::Capabilities(_)));
+                let mut operations = vec!["publish"];
+                if supported {
+                    operations.push(URGENT_PUBLICATION_CAPABILITY);
+                }
+                let caps = serde_json::from_value(json!({
+                    "api_version":1,"supported_versions":[1],"operations":operations,
+                    "evidence_variants":[],"native_contracts":[],"modes":[],"policies":[],"reply_policies":[],
+                    "limits":{"registration_request_bytes":4096,"core_request_bytes":4096,
+                        "response_bytes":4096,"payload_bytes":2048,"metadata_entries":0,
+                        "rendered_manifest_bytes":4096,"open_routes":0,"assertions":0},
+                    "grant":{"allowed_modes":[],"allowed_policies":[],"allowed_kinds":[],
+                        "reply_policies":[],"direct_address":true,"native_scopes":[]},
+                    "features":{"consume_assertion":false,"delivery_scopes":true,"host_observations":false},
+                    "retention":{"durable_keys":true,"closed_tombstones":true,"credential_independent_identity":true}
+                }))?;
+                let mut reply = encode_response(&Response::ok(
+                    request.request_id,
+                    OperationResult::Capabilities(caps),
+                ))?;
+                reply.push(b'\n');
+                adapter.write_all(&reply).await?;
+                drop(adapter);
+
+                let (mut first, _) = core.accept().await?;
+                let original = integrations::read_frame(&mut first).await?;
+                drop(first);
+                let (mut second, _) = core.accept().await?;
+                let replay = integrations::read_frame(&mut second).await?;
+                assert_eq!(original, replay);
+                let request = decode_request(&replay)?;
+                let params = match request.operation {
+                    Operation::Publish(params) if !supported => params,
+                    Operation::PublishUrgent(params) if supported => params,
+                    _ => return Err("unexpected publication operation".into()),
+                };
+                assert_eq!(params.urgent, supported);
+                let receipt = EventReceipt {
+                    producer: "fixture".into(),
+                    intent_hash: publication_intent_fingerprint(&params)?,
+                    event_id: params.event_id,
+                    envelope_hash: "0".repeat(64),
+                    accepted_at_ms: 1,
+                    acceptance_seq: 1,
+                    destination: FrozenDestination {
+                        address: "local/codex/main/owner".into(),
+                        route_key: None,
+                        caller_scope: None,
+                        destination_scope: None,
+                    },
+                };
+                let result = PublishResult {
+                    receipt,
+                    replayed: true,
+                };
+                let result = if supported {
+                    OperationResult::PublishUrgent(result)
+                } else {
+                    OperationResult::Publish(result)
+                };
+                let mut reply = encode_response(&Response::ok(request.request_id, result))?;
+                reply.push(b'\n');
+                second.write_all(&reply).await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let pool = async {
+                let (producer, original) =
+                    freeze_bridge_publication(&store, &config, &effect).await?;
+                assert_eq!(original.get("urgent"), supported.then_some(&json!(true)));
+                let state = integrations::deliver_chat_notice(
+                    config.clone(),
+                    producer,
+                    serde_json::from_value(original.clone())?,
+                    false,
+                )
+                .await?;
+                assert_eq!(state, "unknown");
+                drop(store);
+                let store = Arc::new(Mutex::new(Store::open(&config.database_path)?));
+                let (producer, replay) =
+                    freeze_bridge_publication(&store, &config, &effect).await?;
+                assert_eq!(original, replay);
+                let state = integrations::deliver_chat_notice(
+                    config,
+                    producer,
+                    serde_json::from_value(replay)?,
+                    false,
+                )
+                .await?;
+                assert_eq!(state, "custody");
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(peer, pool)
+            })
+            .await??;
+        }
         Ok(())
     }
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 0.4.2
+
+- Updated the Agent Bridge SDK pin to 0.9.0.
+- Bridge producer notices use urgent delivery for leader-to-member direct messages,
+  targeted assignment changes and instructions to finish after membership ends or
+  a chat pool completes. Pool uses normal delivery when the producer does not
+  advertise urgency and preserves the original publication across retries.
+
 ## 0.4.1
 
 - Chat seat projections in members and inventory now expose the number of

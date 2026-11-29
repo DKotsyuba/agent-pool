@@ -1211,9 +1211,18 @@ current member IDs, roster names or roles: only the resolved seats are woken,
 the journal event records them as `audience`, and the notice (`To: …`) and
 history (`notify=…`) show them. The message stays readable by every seat. An
 unmatched entry fails with the current member IDs. Owner posts ignore `notify`
-and reach all current admitted seats. Completion and
-closure send informational notices. The optional initiating Bridge address
+and reach all current admitted seats. Completion and closure tell the seats to
+finish. The optional initiating Bridge address
 continues to route member-to-owner messages and agreement notices.
+
+Public producer notices request urgency for direct leader-to-member messages,
+targeted assignment changes and instructions to finish after closure,
+replacement, removal or chat completion. Free-form peer messages and
+informational notices use ordinary delivery. Pool saves the requested urgency
+with the notice, selects urgent publication only when authenticated Bridge
+capabilities advertise `publish_urgent`, and freezes the negotiated publication
+before its first send. Retries and status lookups use the frozen identity.
+The separate managed-owner egress protocol has no urgency field.
 
 Before freezing a member publication, Pool resolves the latest Run execution
 through `agent_integration` against the seat's recorded Run store. Unresolved

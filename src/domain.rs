@@ -1261,6 +1261,9 @@ pub enum Work {
         scope: String,
         /// Frozen payload text.
         text: String,
+        /// Requests urgent delivery when the producer supports it.
+        #[serde(default, skip_serializing_if = "false_value")]
+        urgent: bool,
     },
     /// Retire a membership scope, cancelling only Bridge work not yet handed off.
     Retire {

@@ -276,6 +276,7 @@ pub(super) fn queue_owner_notice(
         &format!("owner:{pool_id}"),
         text,
         Some(event.event_id),
+        false,
     )
 }
 /// Checks the mode without exposing routing metadata.
@@ -1300,6 +1301,7 @@ pub(super) fn queue_chat_notices(
                 address: "pool-chat-unresolved".into(),
                 scope: scope(member),
                 text: text.clone(),
+                urgent: urgent_member_notice(event, member),
             },
         )?;
         db.execute(

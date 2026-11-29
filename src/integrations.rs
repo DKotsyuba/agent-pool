@@ -351,13 +351,13 @@ fn verified_actor(
     )
 }
 
-/// Creates the complete immutable publication to persist before the first provider write.
-/// Every field is explicit; deployments must never regenerate changed defaults on a retry.
+/// Creates publication parameters from the saved notice intent, before capability negotiation.
 pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
     let Work::Deliver {
         address,
         scope,
         text,
+        urgent,
     } = &effect.work
     else {
         return Err(Fault::Internal);
@@ -375,7 +375,25 @@ pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
         metadata: Metadata::new(),
         expires_at_ms: None,
         delivery_scope_key: Some(scope.clone()),
+        urgent: *urgent,
     })
+}
+
+/// Selects urgency before the first write. If support cannot be established, normal delivery
+/// remains available. The caller freezes the selected intent before publishing.
+pub(crate) async fn negotiate_urgent_publication(config: Config) -> bool {
+    tokio::task::spawn_blocking(move || {
+        bridge_with_timeout(&config, false, Duration::from_secs(1), false)
+            .ok()
+            .and_then(|client| client.capabilities(id()).ok())
+            .is_some_and(|caps| {
+                caps.operations
+                    .iter()
+                    .any(|op| op == bridge_sdk::publication::URGENT_PUBLICATION_CAPABILITY)
+            })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Validates full receipt identity, including producer, immutable intent and canonical destination.
@@ -3068,6 +3086,7 @@ mod tests {
             pool_id: id(),
             member_id: None,
             work: Work::Deliver {
+                urgent: false,
                 address: allowed,
                 scope: scope.clone(),
                 text: "isolated custody fixture".into(),
@@ -3120,6 +3139,7 @@ mod tests {
         let denied_effect = Effect {
             effect_id: format!("agent-pool-fixture-{}", id()),
             work: Work::Deliver {
+                urgent: false,
                 address: denied,
                 scope: format!("agent-pool-fixture-{}", id()),
                 text: "isolated forbidden fixture".into(),

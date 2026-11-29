@@ -2103,6 +2103,7 @@ async fn chat_migrates_pending_v18_notice() -> Result<(), Box<dyn std::error::Er
             member_id: None,
             state: "queued".into(),
             work: crate::domain::Work::Deliver {
+                urgent: false,
                 address: "pool-chat-unresolved".into(),
                 scope: format!("agent-pool:member:{member_id}"),
                 text: format!(
