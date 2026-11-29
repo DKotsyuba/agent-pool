@@ -2131,8 +2131,19 @@ PRAGMA user_version=5;")?;
             .optional()?;
         if let Some((p, s)) = prior {
             let value: serde_json::Value = decode(&s)?;
-            if notice.is_none() && value != *params {
-                return Err(Fault::Conflict);
+            if notice.is_none() || !chat::is_notice(&tx, effect_id)? {
+                let mut expected = params.clone();
+                // Expiry belongs to the first freeze. All other legacy fields
+                // must still match before the caller handles a producer change.
+                if notice.is_some()
+                    && !urgent
+                    && let Some(expiry) = value["expires_at_ms"].as_i64().filter(|ms| *ms > 0)
+                {
+                    expected["expires_at_ms"] = expiry.into();
+                }
+                if value != expected {
+                    return Err(Fault::Conflict);
+                }
             }
             return Ok((p, value));
         }
