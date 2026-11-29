@@ -1725,6 +1725,7 @@ pub(crate) mod tests {
             pool_id: binding.pool_id.clone(),
             member_id: Some(binding.member_id.clone()),
             work: Work::Deliver {
+                urgent: false,
                 address: binding.actor.address.clone(),
                 scope: if final_notice {
                     "final:member".into()

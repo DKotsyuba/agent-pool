@@ -1508,6 +1508,7 @@ pub(crate) fn switch(db: &mut Connection, id: &str, attested: &Attested) -> Resu
         &crate::store::scope(&candidate.member.member_id),
         intro,
         Some(event.event_id),
+        false,
     )?;
     tx.execute(
         "UPDATE managed_enrollment_jobs SET state='retired' WHERE member=?1 AND state IN ('bound_pending_join','active')",

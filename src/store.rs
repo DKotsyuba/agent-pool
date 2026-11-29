@@ -2046,6 +2046,30 @@ PRAGMA user_version=5;")?;
         tx.commit()?;
         Ok(first)
     }
+    /// Returns the negotiated urgency of a frozen publication, including legacy normal intent.
+    pub(crate) fn frozen_publication_urgency(
+        &self,
+        effect_id: &str,
+    ) -> Result<Option<bool>, Fault> {
+        let params: Option<String> = self
+            .db
+            .query_row(
+                "SELECT params FROM publications WHERE effect=?1",
+                [effect_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        params
+            .map(|raw| {
+                let value: serde_json::Value = decode(&raw)?;
+                Ok(value
+                    .get("urgent")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false))
+            })
+            .transpose()
+    }
+
     /// Freezes the producer association and exact provider publication before the first write.
     /// Every retry must match the persisted parameters. Returns the original producer so
     /// callers can hold delivery if it differs from the current configuration.
@@ -2738,6 +2762,7 @@ PRAGMA user_version=5;")?;
                     &scope(&b.member.member_id),
                     onboarding(&pool, &members, &b.member)?,
                     None,
+                    false,
                 )?;
             }
             let mut stmt=tx.prepare("SELECT id,data FROM effects WHERE member=?1 AND state='awaiting_binding' ORDER BY sequence")?;
@@ -2836,6 +2861,7 @@ PRAGMA user_version=5;")?;
                 &format!("owner:{pool_id}"),
                 notification(&p, &bindings(&tx, pool_id)?, &ev)?,
                 Some(ev.event_id),
+                false,
             )?;
         }
         tx.commit()?;
@@ -3839,6 +3865,9 @@ fn execute_authorized(
                 direct_scope.as_deref().ok_or(Fault::Internal)?,
                 notification(&p, &roster, &event)?,
                 Some(event.event_id),
+                target
+                    .as_deref()
+                    .is_some_and(|member| urgent_member_notice(&event, member)),
             )?;
         }
     } else {
@@ -3875,6 +3904,7 @@ fn execute_authorized(
                 &scope(member_id),
                 intro,
                 Some(event.event_id),
+                false,
             )?;
         } else if let (Some(spec), Some(route)) = (start_spec.as_ref(), enrollment) {
             queue_delivery(
@@ -3885,6 +3915,7 @@ fn execute_authorized(
                 &scope(member_id),
                 intro.clone(),
                 Some(event.event_id),
+                false,
             )?;
             let job = crate::managed_enrollment::ReservedJob {
                 member_id: member_id.to_owned(),
@@ -3943,6 +3974,7 @@ fn execute_authorized(
                 &scope(member_id),
                 intro.clone(),
                 Some(event.event_id),
+                false,
             )?;
             jobs.push(crate::managed_enrollment::ReservedJob {
                 member_id: member_id.clone(),
@@ -5058,6 +5090,7 @@ fn completed_admission_notice(db: &Connection, effect: &Effect) -> Result<(), Fa
             Work::Deliver {
                 address,
                 scope: format!("owner:{}", effect.pool_id),
+                urgent: false,
                 text: format!(
                     "Pool {} is completed; admission {} needs owner reconciliation and was not installed.",
                     effect.pool_id, effect.effect_id
@@ -5847,6 +5880,7 @@ pub(crate) fn completion_effects(
         Work::Deliver {
             address,
             scope: format!("owner:{pool_id}"),
+            urgent: false,
             text: text.clone(),
         },
     )?;
@@ -5873,6 +5907,7 @@ pub(crate) fn final_notice(
                 p.pool_id
             ),
             Some(event_id),
+            true,
         )?;
     }
     Ok(())
@@ -6048,6 +6083,10 @@ fn queue(db: &Connection, pool: &str, member: Option<&str>, work: Work) -> Resul
     Ok(e.effect_id)
 }
 /// Enqueues a bounded exact payload; over-budget output aborts the entire originating transaction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit routing, event linkage and delivery intent"
+)]
 pub(crate) fn queue_delivery(
     db: &Connection,
     pool: &str,
@@ -6056,6 +6095,7 @@ pub(crate) fn queue_delivery(
     scope: &str,
     text: String,
     event_id: Option<u64>,
+    urgent: bool,
 ) -> Result<(), Fault> {
     if text.len() > 16384 {
         return Err(Fault::Invalid);
@@ -6068,6 +6108,7 @@ pub(crate) fn queue_delivery(
             address: address.into(),
             scope: scope.into(),
             text,
+            urgent,
         },
     )?;
     if let (Some(member), Some(event_id)) = (member, event_id) {
@@ -6085,6 +6126,19 @@ pub(crate) fn queue_delivery(
     }
     Ok(())
 }
+/// Classifies member-facing journal notices by their effect on the recipient's current work.
+/// Free-form member messages have no structured blocking-reply or claim designation.
+fn urgent_member_notice(event: &Event, member: &str) -> bool {
+    let targeted = event.recipient.as_deref() == Some(member);
+    match event.kind.as_str() {
+        // The replacement caller passes only the retired seat to the notice queue.
+        "pool_closed" | "pool_completed" | "seat_replaced" => true,
+        "assignment_changed" => targeted,
+        "direct_message" => targeted && matches!(event.author, Author::Leader),
+        _ => false,
+    }
+}
+
 /// Sends safe system/message events to current members, excluding the caller's redundant
 /// wakeup and members the event itself created (their onboarding carries the same roster).
 pub(crate) fn system_deliveries(
@@ -6109,6 +6163,7 @@ pub(crate) fn system_deliveries(
                 &scope(&b.member.member_id),
                 text.clone(),
                 Some(e.event_id),
+                urgent_member_notice(e, &b.member.member_id),
             )?;
         }
     }
@@ -6278,6 +6333,7 @@ fn failure_event(
             &format!("owner:{pool_id}"),
             notification(&p, &roster, &e)?,
             Some(e.event_id),
+            false,
         )?;
     }
     db.execute(
@@ -6348,6 +6404,39 @@ fn decode<T: DeserializeOwned>(value: &str) -> Result<T, Fault> {
 )]
 mod tests {
     use super::*;
+    /// Checks only structurally identified, work-changing notices request urgency.
+    #[test]
+    fn urgent_member_notice_mapping() {
+        let mut event: Event = serde_json::from_value(serde_json::json!({
+            "event_id":1, "revision":1, "kind":"direct_message",
+            "author":{"kind":"leader"}, "body":"message", "recipient":"seat"
+        }))
+        .unwrap();
+        for (kind, author, urgent) in [
+            ("direct_message", Author::Leader, true),
+            ("direct_message", Author::Member("peer".into()), false),
+            ("assignment_changed", Author::Leader, true),
+            ("seat_replaced", Author::Service, true),
+            ("pool_closed", Author::Leader, true),
+            ("pool_completed", Author::Service, true),
+            ("message", Author::Leader, false),
+            ("member_joined", Author::Member("seat".into()), false),
+            ("member_removed", Author::Leader, false),
+            ("proposal_opened", Author::Leader, false),
+            ("replacement_cancelled", Author::Leader, false),
+            ("owner_message", Author::Member("peer".into()), false),
+        ] {
+            event.kind = kind.into();
+            event.author = author;
+            assert_eq!(urgent_member_notice(&event, "seat"), urgent, "{kind}");
+            assert_eq!(
+                urgent_member_notice(&event, "other"),
+                matches!(kind, "pool_closed" | "pool_completed" | "seat_replaced"),
+                "{kind}"
+            );
+        }
+    }
+
     /// Isolated store fixture rooted exclusively in the task's approved TMPDIR.
     fn fixture() -> (tempfile::TempDir, Store) {
         let root = std::env::var_os("TMPDIR").expect("task TMPDIR required");
@@ -10503,7 +10592,17 @@ mod tests {
         let lead = actor("lead");
         let p = make(&mut s, &lead, "one");
         for _ in 0..40 {
-            queue_delivery(&s.db, &p, None, &lead.address, "owner", "test".into(), None).unwrap();
+            queue_delivery(
+                &s.db,
+                &p,
+                None,
+                &lead.address,
+                "owner",
+                "test".into(),
+                None,
+                false,
+            )
+            .unwrap();
         }
         s.db.execute("UPDATE effects SET state='custody'", [])
             .unwrap();

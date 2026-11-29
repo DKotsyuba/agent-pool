@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-pool"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bridge-sdk",
  "chrono",
@@ -123,8 +123,8 @@ dependencies = [
 
 [[package]]
 name = "bridge-protocol"
-version = "0.7.2"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=2743c00cb4a0e9d3f6633d850b550d264dbfb6f1#2743c00cb4a0e9d3f6633d850b550d264dbfb6f1"
+version = "0.9.0"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
 dependencies = [
  "serde",
  "serde_json",
@@ -133,8 +133,8 @@ dependencies = [
 
 [[package]]
 name = "bridge-sdk"
-version = "0.7.2"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=2743c00cb4a0e9d3f6633d850b550d264dbfb6f1#2743c00cb4a0e9d3f6633d850b550d264dbfb6f1"
+version = "0.9.0"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
 dependencies = [
  "bridge-protocol",
  "serde",
@@ -408,7 +408,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "family-delivery"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fs2",
  "serde",
@@ -703,7 +703,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mcp-presentation"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "minijinja",
  "serde",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "clap",
  "family-delivery",
