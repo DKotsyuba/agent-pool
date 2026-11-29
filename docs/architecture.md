@@ -335,7 +335,8 @@ there is no inferred managed-server pin. The B1 SDK checks that exact loaded bui
 on the same socket before sending any request or credential. Changing an existing
 configuration to include these fields is an operator action, not an installation.
 The Pool producer needs SelfActor registration, its assertion audience, direct-address
-Message delivery with KeepAll, kind `agent_pool`, and delivery scopes. Observation
+Message delivery with KeepAll, kinds `agent_pool` and `pool.chat-digest`, and
+delivery scopes. Observation
 uses a separate opt-in credential. Missing Run leaves external-agent pools usable.
 Run defaults to the same-user private socket policy. Linux can opt into a different
 `run_peer_uid` only with a full identity UID map and a Run-owned socket without
@@ -1222,15 +1223,28 @@ informational notices use ordinary delivery. Pool saves the requested urgency
 with the notice, selects urgent publication only when authenticated Bridge
 capabilities advertise `publish_urgent`, and freezes the negotiated publication
 before its first send. Retries and status lookups use the frozen identity.
-The separate managed-owner egress protocol has no urgency field.
+New ordinary public Bridge publications expire `notice_ttl_secs` seconds after
+freeze (default 86400). Notices that request urgency have no expiry, including
+when Bridge can only publish them in normal mode. The separate managed egress
+protocol has neither urgency nor expiry fields.
+
+For each recipient, Pool combines contiguous runs of still-unfrozen ordinary
+chat messages into `pool.chat-digest` publications. Entries use journal order,
+UTC times, display names and audience labels, with at most eight entries and
+4096 payload bytes per digest. Overflow stays queued for the next digest. A transaction persists the
+complete Bridge publication and associates its constituent notices with that
+event ID. Existing frozen notices and urgent notices retain independent delivery.
 
 Before freezing a member publication, Pool resolves the latest Run execution
 through `agent_integration` against the seat's recorded Run store. Unresolved
 addresses retry after 5 seconds, doubling to 60 seconds, within a ten-minute
 window. The indexed chat queue runs up to four concurrent resolutions per
 resident tick after owner and managed work. A close notice gets one lookup for
-each seat current at closure. A transaction authorizes the first Bridge send
-only while the exact seat is eligible, serialized with close and replacement.
+each seat current at closure. Retirement ends new ordinary notice creation for
+that seat. Pool still authorizes the first Bridge send for notices queued before
+retirement, including publications already frozen at the time.
+The final membership-ending notice waits for earlier notices to the same seat
+to start sending or settle before Pool claims it.
 A send authorized before closure may already have reached Bridge. A possible
 send of a retired seat or a closed pool is not replayed and stops being
 polled, keeping its `unknown` state in history; a close notice is the

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## 0.4.3
+
+- Suppress member publications after access ends, with an exception for the
+  membership-ending notice.
+- Give new ordinary Bridge publications a configurable lifetime of 24 hours by default. Work-changing urgent notices have no expiry.
+- Combine pending chat notices for each recipient into ordered, attributed
+  `pool.chat-digest` publications. Frozen publications keep their original
+  payload, expiry and event ID.
+
 ## 0.4.2
 
 - Updated the Agent Bridge SDK pin to 0.9.0.

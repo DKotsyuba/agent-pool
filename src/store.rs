@@ -1581,9 +1581,13 @@ PRAGMA user_version=5;")?;
         if version < 22 {
             chat::migrate_notice_visibility(&db)?;
         }
+        if version < 23 {
+            chat::migrate_notice_digests(&db)?;
+        }
         if version < crate::completion::SCHEMA_VERSION {
             db.execute_batch("COMMIT;")?;
         }
+        chat::install_digest_candidates(&db)?;
         // Idempotent startup reconciliation, also covering stores closed before v16.
         {
             let tx = rusqlite::Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
@@ -2073,21 +2077,49 @@ PRAGMA user_version=5;")?;
     /// Freezes the producer association and exact provider publication before the first write.
     /// Every retry must match the persisted parameters. Returns the original producer so
     /// callers can hold delivery if it differs from the current configuration.
+    #[cfg(test)]
     pub fn freeze_publication(
         &mut self,
         effect_id: &str,
         producer: &str,
         params: &serde_json::Value,
     ) -> Result<(String, serde_json::Value), Fault> {
+        self.freeze_publication_inner(effect_id, producer, params, None)
+    }
+
+    /// Authorizes a public notice and atomically freezes any digest and its expiry.
+    pub(crate) fn freeze_notice_publication(
+        &mut self,
+        effect_id: &str,
+        producer: &str,
+        params: bridge_sdk::bridge_protocol::PublishParams,
+        ttl_secs: u32,
+        reconcile: bool,
+    ) -> Result<(String, serde_json::Value), Fault> {
+        let value = serde_json::to_value(params).map_err(|_| Fault::Internal)?;
+        self.freeze_publication_inner(effect_id, producer, &value, Some((ttl_secs, reconcile)))
+    }
+
+    /// Shares the durable publication boundary with exact-intent test fixtures.
+    fn freeze_publication_inner(
+        &mut self,
+        effect_id: &str,
+        producer: &str,
+        params: &serde_json::Value,
+        notice: Option<(u32, bool)>,
+    ) -> Result<(String, serde_json::Value), Fault> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let retired: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_notice_targets n JOIN members m ON m.id=n.member WHERE n.effect=?1 AND m.current=0 AND n.close_notice=0)", [effect_id], |r| r.get(0))?;
-        if retired {
+        let e = effect(&tx, effect_id)?;
+        let Work::Deliver { urgent, .. } = &e.work else {
+            return Err(Fault::Invalid);
+        };
+        let status_only = notice.is_some_and(|(_, reconcile)| reconcile);
+        if e.state == "cancelled" && !status_only {
             return Err(Fault::Closed);
         }
-        let e = effect(&tx, effect_id)?;
-        if !matches!(e.work, Work::Deliver { .. }) || producer.is_empty() || !params.is_object() {
+        if producer.is_empty() || !params.is_object() {
             return Err(Fault::Invalid);
         }
         let prior: Option<(String, String)> = tx
@@ -2099,17 +2131,43 @@ PRAGMA user_version=5;")?;
             .optional()?;
         if let Some((p, s)) = prior {
             let value: serde_json::Value = decode(&s)?;
-            if value != *params {
+            if notice.is_none() && value != *params {
                 return Err(Fault::Conflict);
             }
             return Ok((p, value));
         }
+        if e.state == "cancelled" {
+            return Err(Fault::Closed);
+        }
+        let mut params = params.clone();
+        let mut digested = Vec::new();
+        if let Some((ttl_secs, _)) = notice
+            && !urgent
+        {
+            params["expires_at_ms"] =
+                (crate::observer::now()? + u64::from(ttl_secs) * 1_000).into();
+            if let Some((payload, members)) = chat::notice_digest(&tx, effect_id)? {
+                params["kind"] = chat::DIGEST_KIND.into();
+                params["payload"] = serde_json::to_value(payload).map_err(|_| Fault::Internal)?;
+                digested = members;
+            }
+        }
         tx.execute(
             "INSERT INTO publications(effect,producer,params) VALUES(?1,?2,?3)",
-            params![effect_id, producer, encode(params)?],
+            params![effect_id, producer, encode(&params)?],
         )?;
+        for included in digested {
+            tx.execute(
+                "UPDATE chat_notice_targets SET pending=0,digest_effect=?2 WHERE effect=?1",
+                params![included, effect_id],
+            )?;
+            tx.execute(
+                "UPDATE effects SET state='cancelled' WHERE id=?1",
+                [&included],
+            )?;
+        }
         tx.commit()?;
-        Ok((producer.into(), params.clone()))
+        Ok((producer.into(), params))
     }
     /// Records an effect outcome without cancelling an admission that may already have been sent.
     pub fn settle_effect(&mut self, effect_id: &str, state: &str) -> Result<(), Fault> {
@@ -3324,7 +3382,6 @@ fn execute_authorized(
             p.closed = true;
             if chat_actor.is_some() {
                 chat::close_batches(db, pid)?;
-                chat::cancel_unsent_notices(db, pid)?;
             }
             stale(&mut p);
             closed_members = roster.clone();
@@ -5817,7 +5874,7 @@ pub(crate) fn stale(p: &mut Pool) {
         x.state = ProposalState::Stale;
     }
 }
-/// Retires access and locally queued work without claiming recall of inflight provider effects.
+/// Retires access and queued work while keeping admitted legacy public deliveries sendable.
 pub(crate) fn remove_binding(db: &Connection, b: &Binding, p: &Pool) -> Result<(), Fault> {
     save_binding(db, b, false)?;
     // A removed P3 enrollee keeps its admitted root and pin as unassigned or
@@ -5825,7 +5882,10 @@ pub(crate) fn remove_binding(db: &Connection, b: &Binding, p: &Pool) -> Result<(
     db.execute("UPDATE managed_enrollment_jobs SET state='retired' WHERE member=?1 AND state IN ('bound_pending_join','active')",[&b.member.member_id])?;
     db.execute("UPDATE managed_enrollment_jobs SET state='unassigned',attention='member_removed' WHERE member=?1 AND state='admitted'",[&b.member.member_id])?;
     db.execute(
-        "UPDATE effects SET state='cancelled' WHERE member=?1 AND state IN ('queued','awaiting_binding')",
+        "UPDATE effects SET state='cancelled' WHERE member=?1 AND state IN ('queued','awaiting_binding')
+         AND NOT (json_extract(data,'$.work.kind')='deliver'
+             AND coalesce(json_extract(data,'$.work.address'),'')!=''
+             AND NOT EXISTS(SELECT 1 FROM managed_delivery_seeds WHERE effect_id=effects.id))",
         [&b.member.member_id],
     )?;
     // Managed scopes use the B2 namespace. A legacy fence is needed only for
@@ -6097,6 +6157,12 @@ pub(crate) fn queue_delivery(
     event_id: Option<u64>,
     urgent: bool,
 ) -> Result<(), Fault> {
+    if let Some(member) = member
+        && !scope.starts_with("final:")
+        && !binding_any(db, member)?.1
+    {
+        return Ok(());
+    }
     if text.len() > 16384 {
         return Err(Fault::Invalid);
     }
@@ -7756,10 +7822,10 @@ mod tests {
     }
     /// Removal revokes reads/actions before replay and readmission never reuses membership IDs.
     #[test]
-    fn removal_cancels_queued_but_preserves_unknown_and_retires_scope() {
+    fn removal_keeps_queued_legacy_publications_and_retires_scope() {
         let (_d, mut s) = fixture();
         let lead = actor("lead");
-        let a = actor("a");
+        let a = Actor::verified("test/codex/store/a".into(), "a", "root").unwrap();
         let p = make(&mut s, &lead, "one");
         let m = add(&mut s, &lead, &p, &a);
         join(&mut s, &a, &p);
@@ -7771,6 +7837,15 @@ mod tests {
             body: "saved".into(),
         });
         s.execute(&a, &post).unwrap();
+        s.execute(
+            &lead,
+            &Command::Post(Message {
+                notify: None,
+                change: change(&s, &p),
+                body: "queued before removal".into(),
+            }),
+        )
+        .unwrap();
         let c = change(&s, &p);
         s.execute(
             &lead,
@@ -7783,6 +7858,19 @@ mod tests {
         assert!(matches!(get(&mut s, &a, &p), Err(Fault::Forbidden)));
         assert!(matches!(s.execute(&a, &post), Err(Fault::Forbidden)));
         assert_eq!(effect(&s.db, &held.effect_id).unwrap().state, "inflight");
+        let prior_count = count(&s, "effects");
+        queue_delivery(
+            &s.db,
+            &p,
+            Some(&m),
+            &a.address,
+            &scope(&m),
+            "attempt after retirement".into(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(count(&s, "effects"), prior_count);
         let queued: Vec<_> = {
             let mut v = Vec::new();
             while let Some(e) = s.next_effect().unwrap() {
@@ -7790,6 +7878,16 @@ mod tests {
             }
             v
         };
+        let legacy = queued.iter().find(|effect|
+            effect.member_id.as_deref() == Some(&m)
+            && matches!(&effect.work, Work::Deliver { text, .. } if text.contains("queued before removal"))
+        ).unwrap();
+        let params = crate::integrations::publication(legacy).unwrap();
+        let (_, frozen) = s
+            .freeze_notice_publication(&legacy.effect_id, "fixture", params, 121, false)
+            .unwrap();
+        assert_eq!(frozen["event_id"], legacy.effect_id);
+        assert!(frozen["expires_at_ms"].is_u64());
         assert_eq!(
             queued
                 .iter()
