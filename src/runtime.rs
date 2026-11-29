@@ -3744,6 +3744,7 @@ async fn freeze_bridge_publication(
     store: &SharedStore,
     config: &Config,
     effect: &Effect,
+    reconcile: bool,
 ) -> Result<(String, serde_json::Value), Fault> {
     let mut params = integrations::publication(effect)?;
     if params.urgent {
@@ -3754,11 +3755,11 @@ async fn freeze_bridge_publication(
                 None => integrations::negotiate_urgent_publication(config.clone()).await,
             };
     }
-    let value = serde_json::to_value(params).map_err(|_| Fault::Internal)?;
     let id = effect.effect_id.clone();
     let producer = config.bridge_producer_id.clone();
+    let ttl_secs = config.notice_ttl_secs;
     stored(store, move |store| {
-        store.freeze_publication(&id, &producer, &value)
+        store.freeze_notice_publication(&id, &producer, params, ttl_secs, reconcile)
     })
     .await
 }
@@ -3818,7 +3819,7 @@ async fn chat_notice_effect(
                 return Err(Fault::Internal);
             };
             *target = address;
-            match freeze_bridge_publication(store, config, &effect).await {
+            match freeze_bridge_publication(store, config, &effect, false).await {
                 Err(Fault::Closed) => return settle(store, effect.effect_id, "cancelled").await,
                 result => result?,
             }
@@ -3869,10 +3870,14 @@ pub(crate) async fn effect(
             if !matches!(notice, crate::store::chat::Notice::Legacy) {
                 return chat_notice_effect(store, config, effect, notice).await;
             }
-            let (producer, value) = match freeze_bridge_publication(store, config, &effect).await {
-                Err(Fault::Closed) => return settle(store, effect.effect_id, "cancelled").await,
-                result => result?,
-            };
+            let (producer, value) =
+                match freeze_bridge_publication(store, config, &effect, reconcile).await {
+                    Err(Fault::Closed) if reconcile => return Ok(()),
+                    Err(Fault::Closed) => {
+                        return settle(store, effect.effect_id, "cancelled").await;
+                    }
+                    result => result?,
+                };
             if producer != config.bridge_producer_id {
                 // Only the original producer may reconcile this publication.
                 return if reconcile {
@@ -5156,6 +5161,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -6063,6 +6069,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -6213,6 +6220,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -6325,6 +6333,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -6622,6 +6631,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -6884,6 +6894,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -7012,6 +7023,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -7300,6 +7312,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -8243,6 +8256,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -8462,6 +8476,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -8977,6 +8992,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -9106,6 +9122,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: Some(crate::config::ManagedRunReader {
                 executable,
                 sha256,
@@ -11638,6 +11655,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -12557,6 +12575,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -12669,6 +12688,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
@@ -13208,8 +13228,13 @@ mod tests {
             };
             let pool = async {
                 let (producer, original) =
-                    freeze_bridge_publication(&store, &config, &effect).await?;
+                    freeze_bridge_publication(&store, &config, &effect, false).await?;
                 assert_eq!(original.get("urgent"), supported.then_some(&json!(true)));
+                assert!(
+                    original
+                        .get("expires_at_ms")
+                        .is_none_or(serde_json::Value::is_null)
+                );
                 let state = integrations::deliver_chat_notice(
                     config.clone(),
                     producer,
@@ -13221,7 +13246,7 @@ mod tests {
                 drop(store);
                 let store = Arc::new(Mutex::new(Store::open(&config.database_path)?));
                 let (producer, replay) =
-                    freeze_bridge_publication(&store, &config, &effect).await?;
+                    freeze_bridge_publication(&store, &config, &effect, false).await?;
                 assert_eq!(original, replay);
                 let state = integrations::deliver_chat_notice(
                     config,
@@ -13406,6 +13431,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,

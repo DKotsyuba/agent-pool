@@ -744,7 +744,7 @@ async fn complete_with_address(
             assert!(matches!(state::notice(store, &id)?, state::Notice::Unresolved { closing: true, .. }));
         }
         for id in ordinary {
-            assert!(matches!(state::notice(store, &id)?, state::Notice::Cancelled));
+            assert!(matches!(state::notice(store, &id)?, state::Notice::Unresolved { closing: false, .. }));
         }
         Ok(())
     }).await?;
@@ -863,7 +863,7 @@ async fn chat_notice_backoff_survives_restart() -> Result<(), Box<dyn std::error
         state::replace(store, parse(replacement)?)?;
         assert!(matches!(
             state::notice(store, &next_id)?,
-            state::Notice::Cancelled
+            state::Notice::Unresolved { closing: false, .. }
         ));
         Ok(())
     })
@@ -1087,7 +1087,7 @@ async fn chat_replays_frozen_publish_after_restart() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-/// Close before the send boundary suppresses publication; close after it preserves status recovery.
+/// Close preserves queued notices and treats possible sends as status-only.
 #[tokio::test]
 async fn chat_close_orders_with_first_send() -> Result<(), Box<dyn std::error::Error>> {
     let (_root, _config, store) = fixture()?;
@@ -1113,17 +1113,21 @@ async fn chat_close_orders_with_first_send() -> Result<(), Box<dyn std::error::E
         );
         assert_eq!(
             state::begin_notice_send(store, second)?,
-            state::NoticeSend::Cancel
+            state::NoticeSend::Publish { replay: false }
         );
         store.settle_effect(second, state::NOTICE_UNDELIVERABLE)?;
         let due = state::due_notices(store, 4, 4)?;
         assert_eq!(due.len(), 3);
+        let mut final_count = 0;
         for notice in due {
-            assert!(matches!(
-                state::notice(store, &notice.effect_id)?,
-                state::Notice::Unresolved { closing: true, .. }
-            ));
+            let state::Notice::Unresolved { closing, .. } =
+                state::notice(store, &notice.effect_id)?
+            else {
+                return Err(Fault::Internal);
+            };
+            final_count += usize::from(closing);
         }
+        assert_eq!(final_count, 2);
         let ChatReply::Overview(overview) =
             state::owner_call(store, "pool_get", json!({"pool_id":pool_id}))?
         else {
@@ -1632,7 +1636,7 @@ async fn chat_unknown_notice_stops_being_polled_for_retired_or_closed()
             "SELECT effect FROM chat_notice_targets WHERE send_started=0 AND pending=1
              ORDER BY effect",
         )?;
-        // Four unsent messages, two unsent close notices and one replacement final notice.
+        // Four pre-retirement messages and three independent final notices.
         assert_eq!((unknown.len(), fresh.len()), (3, 7));
         let final_text: String = db.query_row(
             "SELECT json_extract(e.data,'$.work.text') FROM chat_notice_targets n
@@ -1664,6 +1668,16 @@ async fn chat_unknown_notice_stops_being_polled_for_retired_or_closed()
             .map(|effect| effect.effect_id.clone())
             .collect();
         let mut expected = fresh.clone();
+        let digest_tail: String = store.test_db().query_row(
+            "SELECT effect FROM chat_notice_targets
+             WHERE member=?1 AND close_notice=0 AND send_started=0 ORDER BY event DESC LIMIT 1",
+            [&seats[1]], |row| row.get(0),
+        )?;
+        let waiting_final: String = store.test_db().query_row(
+            "SELECT effect FROM chat_notice_targets WHERE member=?1 AND close_notice=1",
+            [&seats[2]], |row| row.get(0),
+        )?;
+        expected.retain(|effect| effect != &digest_tail && effect != &waiting_final);
         expected.extend([live.clone(), unknown_close.clone()]);
         claimed.sort();
         expected.sort();
@@ -1686,10 +1700,10 @@ async fn chat_unknown_notice_stops_being_polled_for_retired_or_closed()
             db,
             "SELECT effect FROM chat_notice_targets WHERE close_notice=1 AND send_started=0",
         )?;
-        // Unsent notices end or ship through their own claim, never through the sweep.
+        // Replacement retains the unsent ordinary notice.
         assert!(matches!(
             state::notice(store, &retired_fresh)?,
-            state::Notice::Cancelled
+            state::Notice::Unresolved { closing: false, .. }
         ));
         for id in &unsent_close {
             assert!(matches!(
@@ -2552,6 +2566,10 @@ async fn chat_migrates_v19_and_replays_owner_backlog() -> Result<(), Box<dyn std
                 DROP INDEX chat_notices_late_status;
                 DROP INDEX chat_notices_held_by_member;
                 DROP INDEX chat_notices_member_event;
+                DROP VIEW temp.chat_digest_candidates;
+                DROP INDEX chat_notices_digest;
+                ALTER TABLE chat_notice_targets DROP COLUMN digest_effect;
+                ALTER TABLE chat_notice_targets DROP COLUMN digest_continuation;
                 ALTER TABLE chat_notice_targets DROP COLUMN observed_at_ms;
                 ALTER TABLE chat_notice_targets DROP COLUMN custody_since_ms;
                 ALTER TABLE chat_notice_targets DROP COLUMN undeliverable_reason;
@@ -2658,3 +2676,296 @@ async fn chat_migrates_v19_and_replays_owner_backlog() -> Result<(), Box<dyn std
 
 #[path = "chat_recovery_tests.rs"]
 mod recovery_tests;
+
+/// Resolves the fixture address and freezes through the production Store path.
+fn freeze_backlog_notice(
+    store: &mut Store,
+    mut effect: crate::domain::Effect,
+    ttl_secs: u32,
+) -> Result<bridge_sdk::bridge_protocol::PublishParams, Fault> {
+    let crate::domain::Work::Deliver { address, .. } = &mut effect.work else {
+        return Err(Fault::Internal);
+    };
+    *address = "test/codex/route/session".into();
+    let params = integrations::publication(&effect)?;
+    let (_, frozen) =
+        store.freeze_notice_publication(&effect.effect_id, "fixture", params, ttl_secs, false)?;
+    decode_test_publication(frozen)
+}
+
+/// Decodes the frozen wire document for assertions.
+fn decode_test_publication(
+    value: Value,
+) -> Result<bridge_sdk::bridge_protocol::PublishParams, Fault> {
+    serde_json::from_value(value).map_err(|_| Fault::Internal)
+}
+
+/// Oldest-first digests preserve member attribution, recipient isolation and exact frozen replay.
+#[tokio::test]
+async fn chat_backlog_digest_orders_and_bounds_publications()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    assert_eq!(config.notice_ttl_secs, 86_400);
+    let batch = reserve(&store, None).await?;
+    install(&store, &batch).await?;
+    let (anchor, frozen) = stored(&store, move |store| {
+        for (index, body) in ["first\nsecond".to_owned(), "two".into()]
+            .into_iter().chain((0..4).map(|n| format!("{n} {}", "λ".repeat(600))))
+            .enumerate()
+        {
+            state::owner_call(store, "pool_post", json!({
+                "pool_id": batch.pool_id, "expected_revision": index + 1,
+                "request_key": format!("digest-{index}"), "body": body
+            }))?;
+        }
+        let db = store.test_db();
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.recorded_at_ms',619000 + id*1000)
+             WHERE json_extract(data,'$.kind')='message'",
+            [],
+        )?;
+        let seat = &batch.jobs[0].member_id;
+        let author = &batch.jobs[1].member_id;
+        let name: String = db.query_row(
+            "SELECT json_extract(data,'$.member.name') FROM members WHERE id=?1",
+            [author],
+            |row| row.get(0),
+        )?;
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.author',json_object('kind','member','member_id',?1))
+             WHERE id=(SELECT min(event) FROM chat_notice_targets)",
+            [author],
+        )?;
+
+        let mut anchor = None;
+        let mut frozen = None;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let due = state::due_notices(store, 8, 0)?;
+            assert_eq!(due.len(), 3);
+            for effect in due {
+                let target: String = store.test_db().query_row(
+                    "SELECT member FROM chat_notice_targets WHERE effect=?1",
+                    [&effect.effect_id], |row| row.get(0),
+                )?;
+                let before = crate::observer::now()?;
+                let params = freeze_backlog_notice(store, effect.clone(), 121)?;
+                let after = crate::observer::now()?;
+                assert_eq!(params.kind, "pool.chat-digest");
+                assert!(!params.urgent);
+                assert!((before + 121_000..=after + 121_000).contains(
+                    &params.expires_at_ms.ok_or(Fault::Internal)?
+                ));
+                assert!(params.payload.as_str().len() <= 4096);
+                if target == *seat {
+                    seen.extend(params.payload.as_str().lines().skip(1).map(str::to_owned));
+                    if anchor.is_none() {
+                        assert_eq!(params.payload.as_str().lines().next(),
+                            Some("Pool chat, 5 messages since 00:10:"));
+                        anchor = Some(effect.clone());
+                        frozen = Some(params);
+                    }
+                }
+                assert_eq!(
+                    state::begin_notice_send(store, &effect.effect_id)?,
+                    state::NoticeSend::Publish { replay: false },
+                );
+                store.settle_effect(&effect.effect_id, "accepted")?;
+            }
+            if seen.len() >= 6 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 6);
+        assert!(seen[0].ends_with(&format!(" {name} → all: first second")));
+        assert!(seen[1].ends_with(" leader → all: two"));
+        for (index, line) in seen[2..].iter().enumerate() {
+            assert!(line.contains(&format!(" leader → all: {index} λ")));
+            assert!(line.ends_with('…'));
+        }
+        Ok((anchor.ok_or(Fault::Internal)?, frozen.ok_or(Fault::Internal)?))
+    }).await?;
+    drop(store);
+    let mut reopened = Store::open(&config.database_path)?;
+    assert_eq!(freeze_backlog_notice(&mut reopened, anchor, 1)?, frozen);
+    Ok(())
+}
+
+/// Retirement retains pre-end notices and waits through their address backoff before the final notice.
+#[tokio::test]
+async fn chat_backlog_retirement_keeps_pre_end_notices() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    let batch = reserve(&store, None).await?;
+    install(&store, &batch).await?;
+    stored(&store, move |store| {
+        let pid = &batch.pool_id;
+        let member = &batch.jobs[0].member_id;
+        state::owner_call(
+            store,
+            "pool_post",
+            json!({"pool_id":pid,"expected_revision":1,
+            "request_key":"before-retire","body":"old"}),
+        )?;
+        let mut claimed = None;
+        for effect in state::due_notices(store, 3, 0)? {
+            let target: String = store.test_db().query_row(
+                "SELECT member FROM chat_notice_targets WHERE effect=?1",
+                [&effect.effect_id],
+                |row| row.get(0),
+            )?;
+            if target == *member {
+                freeze_backlog_notice(store, effect.clone(), 86_400)?;
+                claimed = Some(effect);
+            }
+        }
+        let claimed = claimed.ok_or(Fault::Internal)?;
+        state::owner_call(
+            store,
+            "pool_post",
+            json!({"pool_id":pid,"expected_revision":2,
+            "request_key":"unfrozen-before-retire","body":"still queued"}),
+        )?;
+        state::replace(
+            store,
+            parse(json!({"pool_id":pid,"expected_revision":3,
+            "request_key":"retire","member_id":member,"member":spec("implement")}))?,
+        )?;
+        assert_eq!(
+            state::begin_notice_send(store, &claimed.effect_id)?,
+            state::NoticeSend::Publish { replay: false }
+        );
+        state::owner_call(
+            store,
+            "pool_post",
+            json!({"pool_id":pid,"expected_revision":4,
+            "request_key":"after-retire","body":"new"}),
+        )?;
+        let (ordinary, final_count): (i64, i64) = store.test_db().query_row(
+            "SELECT sum(close_notice=0),sum(close_notice=1)
+             FROM chat_notice_targets WHERE member=?1",
+            [member],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((ordinary, final_count), (2, 1));
+        let (queued, final_id): (String, String) = store.test_db().query_row(
+            "SELECT older.effect, final.effect FROM chat_notice_targets older
+             JOIN chat_notice_targets final ON final.member=older.member AND final.close_notice=1
+             WHERE older.member=?1 AND older.close_notice=0 AND older.send_started=0",
+            [member],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        state::defer_notice(store, &queued)?;
+        let due = state::due_notices(store, 8, 0)?;
+        assert!(
+            due.iter()
+                .all(|effect| effect.effect_id != queued && effect.effect_id != final_id)
+        );
+        store.test_db().execute(
+            "UPDATE chat_notice_targets SET next_resolve_ms=0 WHERE effect=?1",
+            [&queued],
+        )?;
+        let mut unfrozen_published = false;
+        for effect in state::due_notices(store, 8, 0)? {
+            assert_ne!(effect.effect_id, final_id);
+            let state::Notice::Unresolved { binding, closing } =
+                state::notice(store, &effect.effect_id)?
+            else {
+                continue;
+            };
+            if !closing && binding.member.member_id == *member {
+                let params = freeze_backlog_notice(store, effect.clone(), 121)?;
+                assert!(params.payload.as_str().contains("still queued"));
+                assert_eq!(
+                    state::begin_notice_send(store, &effect.effect_id)?,
+                    state::NoticeSend::Publish { replay: false }
+                );
+                unfrozen_published = true;
+            }
+        }
+        assert!(unfrozen_published);
+        let final_effect = state::due_notices(store, 8, 0)?
+            .into_iter()
+            .find(|effect| effect.effect_id == final_id)
+            .ok_or(Fault::Internal)?;
+        let params = freeze_backlog_notice(store, final_effect, 121)?;
+        assert!(params.urgent);
+        assert_eq!(params.expires_at_ms, None);
+        assert_eq!(params.kind, "agent_pool");
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// A proposal interrupts a chat run and must cross the send boundary before later chat.
+#[tokio::test]
+async fn chat_backlog_proposal_separates_digest_runs() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    let batch = reserve(&store, None).await?;
+    install(&store, &batch).await?;
+    stored(&store, move |store| {
+        for (index, body) in ["A", "B", "C", "D"].into_iter().enumerate() {
+            state::owner_call(
+                store,
+                "pool_post",
+                json!({
+                    "pool_id":batch.pool_id,"expected_revision":index+1,
+                    "request_key":body,"body":body
+                }),
+            )?;
+        }
+        let member = &batch.jobs[0].member_id;
+        let other = &batch.jobs[1].member_id;
+        let db = store.test_db();
+        db.execute("DELETE FROM chat_notice_targets WHERE member<>?1", [member])?;
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.kind','proposal_opened')
+            WHERE json_extract(data,'$.body')='B'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.kind','direct_message','$.recipient',?1,
+            '$.author',json_object('kind','member','member_id',?2))
+            WHERE json_extract(data,'$.body')='C'",
+            [member, other],
+        )?;
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.audience',json_array(?1,?2))
+            WHERE json_extract(data,'$.body')='D'",
+            [member, other],
+        )?;
+        let display = |id: &str| {
+            db.query_row(
+                "SELECT json_extract(data,'$.member.name') FROM members WHERE id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+        };
+        let (recipient, sender) = (display(member)?, display(other)?);
+        for body in ["A", "B", "C"] {
+            let due = state::due_notices(store, 8, 0)?;
+            assert_eq!(due.len(), 1);
+            let effect = due.into_iter().next().ok_or(Fault::Internal)?;
+            let params = freeze_backlog_notice(store, effect.clone(), 121)?;
+            if body == "C" {
+                assert_eq!(params.kind, "pool.chat-digest");
+                let lines: Vec<_> = params.payload.as_str().lines().collect();
+                assert_eq!(lines.len(), 3);
+                assert!(lines[1].ends_with(&format!(" {sender} → {recipient} (direct): C")));
+                assert!(lines[2].ends_with(&format!(" leader → {recipient}, {sender}: D")));
+            } else {
+                assert_eq!(params.kind, "agent_pool");
+                assert!(params.payload.as_str().contains(&format!("\"{body}\"")));
+            }
+            assert_eq!(
+                state::begin_notice_send(store, &effect.effect_id)?,
+                state::NoticeSend::Publish { replay: false }
+            );
+            store.settle_effect(&effect.effect_id, "accepted")?;
+        }
+        assert!(state::due_notices(store, 8, 0)?.is_empty());
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}

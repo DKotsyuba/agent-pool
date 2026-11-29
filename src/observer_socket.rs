@@ -290,6 +290,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             managed_run_transport: None,
             observer_socket: None,

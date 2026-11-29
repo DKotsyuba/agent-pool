@@ -3,8 +3,9 @@ use super::*;
 use crate::{
     chat::{Start, StartMember, *},
     integrations::BatchAdmission,
+    response::one_line,
 };
-use bridge_sdk::bridge_protocol::NativeAddress;
+use bridge_sdk::bridge_protocol::{NativeAddress, Payload};
 use serde_json::{Value, json};
 
 /// Terminal outcome for a member notice whose Bridge address could not be resolved.
@@ -187,6 +188,123 @@ pub(super) fn migrate_notice_visibility(db: &Connection) -> Result<(), Fault> {
         [receipt_clock()?],
     )?;
     Ok(())
+}
+
+/// Retains each journal notice's association with its shared frozen publication.
+pub(super) fn migrate_notice_digests(db: &Connection) -> Result<(), Fault> {
+    db.execute_batch(
+        "ALTER TABLE chat_notice_targets ADD COLUMN digest_effect TEXT REFERENCES publications(effect);
+         ALTER TABLE chat_notice_targets ADD COLUMN digest_continuation INTEGER NOT NULL DEFAULT 0;
+         CREATE INDEX chat_notices_digest ON chat_notice_targets(digest_effect)
+         WHERE digest_effect IS NOT NULL;
+         PRAGMA user_version=23;",
+    )?;
+    Ok(())
+}
+
+/// Shares the eligible queue between the claim and freeze transactions.
+pub(super) fn install_digest_candidates(db: &Connection) -> Result<(), Fault> {
+    db.execute_batch(
+        "CREATE TEMP VIEW chat_digest_candidates AS
+         SELECT n.effect,n.member,n.event,n.digest_continuation,j.data
+         FROM chat_notice_targets n JOIN effects e ON e.id=n.effect JOIN events j ON j.id=n.event
+         WHERE n.pending=1 AND n.send_started=0 AND n.close_notice=0
+         AND e.state='queued' AND NOT coalesce(json_extract(e.data,'$.work.urgent'),0)
+         AND json_extract(j.data,'$.recorded_at_ms') IS NOT NULL
+         AND json_extract(j.data,'$.kind') IN
+             ('message','direct_message')
+         AND NOT EXISTS(SELECT 1 FROM publications p WHERE p.effect=n.effect);",
+    )?;
+    Ok(())
+}
+
+/// Bridge publication kind for coalesced chat notices.
+pub(super) const DIGEST_KIND: &str = "pool.chat-digest";
+const MAX_DIGEST_BYTES: usize = 4096;
+const MAX_DIGEST_MESSAGES: u16 = 8;
+
+/// Builds the oldest bounded prefix for this recipient, retaining the first overflow row.
+pub(super) fn notice_digest(
+    db: &Connection,
+    effect_id: &str,
+) -> Result<Option<(Payload, Vec<String>)>, Fault> {
+    let mut stmt = db.prepare_cached(
+        "SELECT n.effect,c.data,c.digest_continuation
+         FROM chat_digest_candidates a JOIN chat_notice_targets n
+         ON n.member=a.member AND n.event>=a.event
+         LEFT JOIN chat_digest_candidates c ON c.effect=n.effect
+         WHERE a.effect=?1 ORDER BY n.event LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(params![effect_id, MAX_DIGEST_MESSAGES + 1])?;
+    let mut lines = String::new();
+    let mut members = Vec::new();
+    let mut since = String::new();
+    let mut continuation = false;
+    let mut overflow = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let Some(raw) = row.get::<_, Option<String>>(1)? else {
+            break;
+        };
+        let event: Event = decode(&raw)?;
+        let time = event
+            .recorded_at_ms
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .ok_or(Fault::Internal)?;
+        let name = match &event.author {
+            Author::Member(member) => binding_any(db, member)?.0.member.name,
+            _ => notice_author(&event).into(),
+        };
+        let name = one_line(&name, 96);
+        let direct = event.kind == "direct_message";
+        let recipients = event
+            .recipient
+            .iter()
+            .chain(event.audience.iter().flatten())
+            .map(|id| Ok(one_line(&binding_any(db, id)?.0.member.name, 24)))
+            .collect::<Result<Vec<_>, Fault>>()?;
+        let recipients = if recipients.is_empty() {
+            "all".into()
+        } else {
+            recipients.join(", ")
+        };
+        let direct_label = if direct { " (direct)" } else { "" };
+        let body = one_line(&event.body.replace("\r\n", "\n"), 1_000);
+        let line = format!(
+            "\n- {} {name} → {recipients}{direct_label}: {body}",
+            time.format("%H:%M:%S")
+        );
+        // Leave room for the header, including the bounded message count.
+        if members.len() == usize::from(MAX_DIGEST_MESSAGES)
+            || lines.len() + line.len() + 48 > MAX_DIGEST_BYTES
+        {
+            overflow = Some(id);
+            break;
+        }
+        if members.is_empty() {
+            since = time.format("%H:%M").to_string();
+            continuation = row.get(2)?;
+        }
+        members.push(id);
+        lines.push_str(&line);
+    }
+    if members.is_empty() || (members.len() == 1 && !continuation) {
+        return Ok(None);
+    }
+    if let Some(id) = overflow {
+        db.execute(
+            "UPDATE chat_notice_targets SET digest_continuation=1 WHERE effect=?1",
+            [&id],
+        )?;
+    }
+    let payload = Payload::new(format!(
+        "Pool chat, {} messages since {since}:{lines}",
+        members.len()
+    ))
+    .map_err(|_| Fault::Invalid)?;
+    members.remove(0);
+    Ok(Some((payload, members)))
 }
 
 /// Reads the authenticated starter proof, if the pool was started under schema v20.
@@ -690,22 +808,6 @@ pub(super) fn is_notice(db: &Connection, effect: &str) -> Result<bool, Fault> {
         [effect],
         |r| r.get(0),
     )?)
-}
-
-/// Obsoletes ordinary notices at close unless Bridge may already have custody.
-pub(super) fn cancel_unsent_notices(db: &Connection, pool: &str) -> Result<(), Fault> {
-    db.execute(
-        "UPDATE effects SET state='cancelled' WHERE id IN
-         (SELECT n.effect FROM members m JOIN chat_notice_targets n ON n.member=m.id
-          WHERE m.pool=?1 AND n.pending=1 AND n.close_notice=0 AND n.send_started=0)",
-        [pool],
-    )?;
-    db.execute(
-        "UPDATE chat_notice_targets SET pending=0 WHERE pending=1 AND close_notice=0 AND send_started=0
-         AND member IN (SELECT id FROM members WHERE pool=?1)",
-        [pool],
-    )?;
-    Ok(())
 }
 
 /// Settles a pending batch with definitive Run evidence.
@@ -1286,6 +1388,7 @@ pub(super) fn queue_chat_notices(
                 .as_ref()
                 .is_some_and(|recipient| recipient != member)
             || binding.run_id.is_none()
+            || (!closing && !binding_any(db, member)?.1)
             || event
                 .audience
                 .as_ref()
@@ -1354,19 +1457,23 @@ pub(crate) enum Notice {
     },
 }
 
-/// Checks current seat eligibility and the durable resolution deadline.
+/// Resolves the retained recipient and checks the durable resolution deadline.
 pub(crate) fn notice(store: &Store, effect: &str) -> Result<Notice, Fault> {
-    let target: Option<(String, bool, i64)> = store
+    let target: Option<(String, bool, i64, bool)> = store
         .db
         .query_row(
-            "SELECT member,close_notice,resolve_until_ms FROM chat_notice_targets WHERE effect=?1",
+            "SELECT member,close_notice,resolve_until_ms,digest_effect IS NOT NULL
+             FROM chat_notice_targets WHERE effect=?1",
             [effect],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((id, closing, deadline)) = target else {
+    let Some((id, closing, deadline, digested)) = target else {
         return Ok(Notice::Legacy);
     };
+    if digested {
+        return Ok(Notice::Cancelled);
+    }
     let prior: Option<(String, String)> = store
         .db
         .query_row(
@@ -1378,8 +1485,8 @@ pub(crate) fn notice(store: &Store, effect: &str) -> Result<Notice, Fault> {
     if let Some((producer, params)) = prior {
         return Ok(Notice::Frozen(producer, decode(&params)?));
     }
-    let (binding, current) = binding_any(&store.db, &id)?;
-    Ok(if (!current && !closing) || binding.run_id.is_none() {
+    let (binding, _) = binding_any(&store.db, &id)?;
+    Ok(if binding.run_id.is_none() {
         Notice::Cancelled
     } else if receipt_clock()? >= deadline {
         Notice::Undeliverable(if closing {
@@ -1420,8 +1527,11 @@ pub(crate) fn due_notices(store: &mut Store, sends: u16, polls: u16) -> Result<V
     let mut ids = Vec::new();
     for (started, limit) in [(false, sends), (true, polls)] {
         let mut stmt = tx.prepare(
-            "SELECT effect FROM chat_notice_targets WHERE pending=1 AND send_started=?3
-            AND next_resolve_ms<=?1 ORDER BY next_resolve_ms,event,effect LIMIT ?2",
+            "SELECT n.effect FROM chat_notice_targets n WHERE n.pending=1 AND n.send_started=?3
+            AND n.next_resolve_ms<=?1 AND (n.send_started=1 OR NOT EXISTS(
+                SELECT 1 FROM chat_notice_targets older WHERE older.member=n.member
+                AND older.event<n.event AND older.pending=1 AND older.send_started=0))
+            ORDER BY n.next_resolve_ms,n.event,n.effect LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![now, limit, started], |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -1494,7 +1604,7 @@ pub(crate) fn begin_notice_send(store: &mut Store, id: &str) -> Result<NoticeSen
     if started && (!eligible || deadline.is_some_and(|end| now >= end)) {
         return Ok(NoticeSend::Status);
     }
-    if !eligible {
+    if seat.run_id.is_none() {
         return Ok(NoticeSend::Cancel);
     }
     tx.execute("UPDATE chat_notice_targets SET send_started=1,publish_until_ms=coalesce(publish_until_ms,?2)
@@ -1563,11 +1673,14 @@ pub(crate) fn defer_notice(store: &mut Store, id: &str) -> Result<(), Fault> {
 /// Selects the latest journal notice, independent of the order in which effects settle.
 fn seat_notice(db: &Connection, member: &str) -> Result<Option<SeatNotice>, Fault> {
     Ok(db.query_row(
-        "SELECT CASE WHEN n.custody_since_ms IS NOT NULL THEN 'custody' ELSE e.state END,
-                n.custody_since_ms,n.observed_at_ms,n.undeliverable_reason,
-                (SELECT count(*) FROM chat_notice_targets older JOIN effects failure ON failure.id=older.effect
+        "SELECT CASE WHEN delivery.custody_since_ms IS NOT NULL THEN 'custody' ELSE e.state END,
+                delivery.custody_since_ms,delivery.observed_at_ms,delivery.undeliverable_reason,
+                (SELECT count(*) FROM chat_notice_targets older
+                 JOIN effects failure ON failure.id=coalesce(older.digest_effect,older.effect)
                  WHERE older.member=n.member AND older.event<n.event AND failure.state='notice_undeliverable')
-         FROM chat_notice_targets n JOIN effects e ON e.id=n.effect
+         FROM chat_notice_targets n
+         JOIN chat_notice_targets delivery ON delivery.effect=coalesce(n.digest_effect,n.effect)
+         JOIN effects e ON e.id=delivery.effect
          WHERE n.member=?1 ORDER BY n.event DESC LIMIT 1",
         [member],
         |r| Ok(SeatNotice {
@@ -1582,9 +1695,17 @@ fn seat_notice(db: &Connection, member: &str) -> Result<Option<SeatNotice>, Faul
 
 /// Counts held message notices when the oldest for a current seat exceeds ten minutes.
 /// Queries custody for message notices, including backlogs below the display threshold.
-const HELD_MESSAGE_TOTALS: &str = "SELECT count(*),min(n.custody_since_ms)
-         FROM chat_notice_targets n JOIN events j ON j.id=n.event
-         WHERE n.member=?1 AND j.pool=?2 AND n.custody_since_ms IS NOT NULL
+const HELD_MESSAGE_TOTALS: &str = "WITH held AS (
+         SELECT effect,event,custody_since_ms FROM chat_notice_targets
+         WHERE member=?1 AND custody_since_ms IS NOT NULL
+         ), entries AS (
+             SELECT event,custody_since_ms FROM held
+             UNION ALL
+             SELECT n.event,h.custody_since_ms FROM held h
+             JOIN chat_notice_targets n ON n.digest_effect=h.effect
+         )
+         SELECT count(*),min(entries.custody_since_ms) FROM entries
+         JOIN events j ON j.id=entries.event WHERE j.pool=?2
          AND json_extract(j.data,'$.kind') IN ('message','direct_message')";
 
 /// Formats current seat backlogs whose oldest message exceeds the display threshold.

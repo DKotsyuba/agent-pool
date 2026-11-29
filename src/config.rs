@@ -52,6 +52,9 @@ pub struct Config {
     /// Globally permit quota-triggered chat seat recovery. Defaults to true.
     #[serde(default = "crate::chat_recovery::enabled_by_default")]
     pub auto_resume: bool,
+    /// Lifetime of a newly frozen ordinary Bridge publication, in seconds.
+    #[serde(default = "default_notice_ttl_secs")]
+    pub notice_ttl_secs: u32,
     /// Optional separately provisioned Run reader for managed outcome and namespace operations.
     pub managed_run_reader: Option<ManagedRunReader>,
     /// Optional separately provisioned private Run attempt transport; absence disables it.
@@ -251,6 +254,10 @@ pub struct ManagedRunTransport {
     /// Exact Run managed role selected for every P3 enrollment job.
     pub managed_role: Option<String>,
 }
+/// Returns the default 24-hour lifetime of an ordinary Bridge notice.
+pub(crate) const fn default_notice_ttl_secs() -> u32 {
+    86_400
+}
 impl Config {
     /// Reads a bounded TOML file and rejects relative paths, unknown keys and incomplete grants.
     /// Does not connect, create files, infer identities or modify endpoint permissions.
@@ -281,7 +288,8 @@ impl Config {
                 return Err(Fault::Invalid);
             }
         }
-        if config.bridge_producer_id.is_empty()
+        if config.notice_ttl_secs == 0
+            || config.bridge_producer_id.is_empty()
             || config.bridge_producer_id.len() > 128
             || config.bridge_audience.is_empty()
             || config.bridge_audience.len() > 256
