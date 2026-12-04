@@ -1858,6 +1858,8 @@ pub struct RunObservation {
     pub restricted_role: bool,
     /// Finite safe state; unknown or unsupported never implies completion.
     pub runtime: String,
+    /// Run's reported execution end time in Unix milliseconds, when available.
+    pub(crate) finished_at_ms: Option<u64>,
     /// Supported terminal failure facts for chat recovery.
     pub(crate) failure: Option<crate::chat_recovery::Failure>,
 }
@@ -1978,6 +1980,12 @@ pub(crate) async fn observe_run(
         restricted_role: communication["state"] == "unsupported"
             && communication["reason"] == "restricted_role",
         runtime,
+        finished_at_ms: result
+            .pointer("/agent/finished_at")
+            .and_then(Value::as_f64)
+            .map(|seconds| seconds * 1000.0)
+            .filter(|millis| (1.0..i64::MAX as f64).contains(millis))
+            .map(|millis| millis as u64),
         failure: crate::chat_recovery::Failure::observed(&result["agent"], sequence),
         sequence,
     })
@@ -2100,6 +2108,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,

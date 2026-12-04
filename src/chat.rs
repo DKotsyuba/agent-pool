@@ -845,6 +845,96 @@ pub(crate) async fn connect_owner(path: &Path, uid: u32) -> Result<UnixStream, F
     }
 }
 
+/// Samples one addressed chat per outbox tick, then commits any eligible stall notice.
+pub(crate) async fn check_stall(
+    config: &Config,
+    store: &SharedStore,
+    cursor: &mut String,
+) -> Result<(), Fault> {
+    if config.run_socket.is_none() {
+        return Ok(());
+    }
+    let after = cursor.clone();
+    let (next, candidate) = stored(store, move |store| state::next_stall(store, &after)).await?;
+    *cursor = next;
+    let Some(candidate) = candidate else {
+        return Ok(());
+    };
+    let Ok(Some((sequences, idle, finished_at_ms))) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stall_activity(config, &candidate.roster),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let threshold = u64::from(config.stall_threshold_secs) * 1000;
+    let now = crate::observer::now()?;
+    stored(store, move |store| {
+        state::record_stall(
+            store,
+            candidate,
+            sequences,
+            idle,
+            finished_at_ms,
+            now,
+            threshold,
+        )
+    })
+    .await
+}
+
+/// Returns fenced sequences, idle state and latest execution end time if all seats report one.
+/// Unknown Run evidence defers the check.
+async fn stall_activity(
+    config: &Config,
+    roster: &[crate::domain::Binding],
+) -> Option<(Vec<u64>, bool, Option<u64>)> {
+    let run_store = integrations::run_store_identity(config).await.ok()?;
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, seat) in roster.iter().enumerate() {
+        let agent = seat.run_id.clone()?;
+        if seat.run_store_id.as_deref() != Some(&run_store) {
+            return None;
+        }
+        let config = config.clone();
+        probes.spawn(async move {
+            (
+                index,
+                integrations::observe_run(&config, &agent, None).await,
+            )
+        });
+    }
+    let mut sequences = vec![0; roster.len()];
+    let mut idle = true;
+    let mut finished_at_ms = Some(0);
+    while let Some(sample) = probes.join_next().await {
+        let (index, observation) = sample.ok()?;
+        let observation = observation.ok()?;
+        if observation.runtime == "unknown"
+            || roster[index]
+                .run_sequence
+                .is_some_and(|minimum| observation.sequence < minimum)
+        {
+            return None;
+        }
+        sequences[index] = observation.sequence;
+        finished_at_ms = finished_at_ms
+            .zip(observation.finished_at_ms)
+            .map(|(latest, finished)| latest.max(finished));
+        idle &= observation.runtime != "active"
+            && !observation
+                .failure
+                .as_ref()
+                .is_some_and(crate::chat_recovery::Failure::waiting_for_quota);
+    }
+    (integrations::run_store_identity(config).await.ok()? == run_store).then_some((
+        sequences,
+        idle,
+        finished_at_ms,
+    ))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "chat_tests.rs"]
 mod tests;

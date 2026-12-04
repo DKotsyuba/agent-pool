@@ -442,6 +442,25 @@ async fn complete_with_address(
         .filter_map(|row| row["name"].as_str())
         .collect::<Vec<_>>();
     assert_eq!(names, MEMBER_TOOLS);
+    for tool in catalog["result"]["tools"].as_array().ok_or("catalog")? {
+        match tool["name"].as_str() {
+            Some("pool_post" | "pool_send_member") => {
+                let description = tool["description"].as_str().ok_or("description")?;
+                assert!(description.contains("never reaches or wakes the leader"));
+                assert!(description.contains("pool_notify_owner"));
+            }
+            Some("pool_notify_owner") => assert!(
+                tool["description"]
+                    .as_str()
+                    .ok_or("description")?
+                    .contains("must use pool_notify_owner")
+            ),
+            _ => (),
+        }
+    }
+    let onboarding = batch.jobs[0].spec.to_string();
+    assert!(onboarding.contains("must go through pool_notify_owner"));
+    assert!(onboarding.contains("pool_post and pool_send_member never reach or wake the leader"));
     let wrong_version =
         call(json!({"jsonrpc":"2.0","id":1,"method":"chat_catalog_v1","params":{"version":2}}))
             .await;
@@ -563,7 +582,13 @@ async fn complete_with_address(
         "owner-note",
         json!({"expected_revision":5,"body":format!("owner-only {}", "x".repeat(2048))}),
     );
-    assert!(ok(&call(note).await));
+    let receipt = call(note.clone()).await;
+    assert!(ok(&receipt));
+    assert_eq!(
+        reply_text(&receipt).contains("no leader address: nobody will be woken"),
+        address.is_none()
+    );
+    assert_eq!(call(note).await, receipt);
     assert!(!reply_text(&call(get_history(1)).await).contains(&"x".repeat(20)));
     let pid = batch.pool_id.clone();
     let sender = batch.jobs[0].member_id.clone();
@@ -3077,5 +3102,179 @@ async fn chat_backlog_proposal_separates_digest_runs() -> Result<(), Box<dyn std
         Ok(())
     })
     .await?;
+    Ok(())
+}
+
+/// Fake receipt time exercises the same store transition used by the resident tick.
+#[tokio::test]
+async fn chat_stall_is_durable_and_rearms_after_activity() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_root, config, shared) = fixture()?;
+    assert_eq!(config.stall_threshold_secs, 1200);
+    let batch = reserve(&shared, Some("test/codex/route/owner")).await?;
+    install(&shared, &batch).await?;
+    let pid = batch.pool_id;
+    let member = batch.jobs[0].member_id.clone();
+    let mut store = shared.lock().map_err(|_| Fault::Internal)?;
+    let (pool, _) = crate::store::pool(store.test_db(), &pid)?;
+    let member = Author::Member(member);
+    let threshold = u64::from(config.stall_threshold_secs) * 1000;
+
+    crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        member.clone(),
+        "This predates the last leader message".into(),
+        None,
+    )?;
+    // Even an old leader message suppresses a notice.
+    let leader = crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        Author::Leader,
+        "Last leader turn".into(),
+        None,
+    )?;
+    assert!(state::next_stall(&store, "")?.1.is_none());
+    let question = crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        member,
+        "Which option should we use?".into(),
+        None,
+    )?;
+    let base = question.recorded_at_ms.ok_or(Fault::Internal)?;
+    assert!(leader.event_id < question.event_id);
+    stall_sample(
+        &mut store,
+        vec![1; 3],
+        true,
+        base + threshold - 1,
+        threshold,
+    )?;
+    assert!(stall_notices(&mut store)?.is_empty());
+    stall_sample(&mut store, vec![1; 3], false, base + threshold, threshold)?;
+    assert!(stall_notices(&mut store)?.is_empty());
+
+    let idle = base + threshold + 1;
+    stall_sample(&mut store, vec![1; 3], true, idle, threshold)?;
+    stall_sample(&mut store, vec![1; 3], true, idle + threshold, threshold)?;
+    let notices = stall_notices(&mut store)?;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains(&format!("Mixed profiles ({pid})")));
+    assert!(notices[0].contains("idle for 0 seconds"));
+    assert!(notices[0].contains("Which option should we use?"));
+    assert!(!notices[0].contains("predates"));
+
+    // Open the same SQLite database again and keep sampling the same idle lineage.
+    drop(store);
+    drop(shared);
+    let mut store = Store::open(&config.database_path)?;
+    stall_sample(
+        &mut store,
+        vec![1; 3],
+        true,
+        idle + 2 * threshold,
+        threshold,
+    )?;
+    assert_eq!(stall_notices(&mut store)?, notices);
+
+    // A member's new execution re-arms the pool even without a new chat message.
+    let resumed = idle + 3 * threshold;
+    stall_sample(&mut store, vec![2, 1, 1], false, resumed, threshold)?;
+    assert_eq!(stall_notices(&mut store)?, notices);
+    stall_sample(&mut store, vec![2, 1, 1], true, resumed + 1, threshold)?;
+    assert_eq!(stall_notices(&mut store)?.len(), 2);
+
+    store.test_db().execute(
+        "UPDATE chat_pools SET owner_address=NULL WHERE pool=?1",
+        [&pid],
+    )?;
+    assert!(state::next_stall(&store, "")?.0.is_empty());
+    Ok(())
+}
+
+/// Applies a sampled roster at a fake wall clock instant.
+fn stall_sample(
+    store: &mut Store,
+    sequences: Vec<u64>,
+    idle: bool,
+    now: u64,
+    threshold: u64,
+) -> Result<(), Fault> {
+    let candidate = state::next_stall(store, "")?.1.ok_or(Fault::Internal)?;
+    state::record_stall(store, candidate, sequences, idle, None, now, threshold)
+}
+
+/// Reads the owner outbox and checks that every automatic delivery has a service event.
+fn stall_notices(store: &mut Store) -> Result<Vec<String>, Fault> {
+    let mut statement = store.test_db().prepare(
+        "SELECT json_extract(f.data,'$.work.text') FROM effects f JOIN events e
+         ON f.pool=e.pool AND json_extract(f.data,'$.work.text')
+            LIKE 'Pool '||e.pool||' event '||e.id||' (owner_message).%'
+         WHERE json_extract(e.data,'$.kind')='owner_message'
+         AND json_extract(e.data,'$.author.kind')='service'
+         AND json_extract(f.data,'$.work.scope')='owner:'||e.pool ORDER BY e.id",
+    )?;
+    Ok(statement
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Samples real status replies over the synthetic Run endpoint, including a busy roster.
+#[tokio::test]
+async fn chat_stall_requires_terminal_run_status_for_every_member()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let batch = reserve(&store, Some("test/codex/route/owner")).await?;
+    install(&store, &batch).await?;
+    let roster = stored(&store, move |store| {
+        crate::store::bindings(store.test_db(), &batch.pool_id)
+    })
+    .await?;
+    let path = config.run_socket.as_ref().ok_or("Run socket")?;
+    let run = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+
+    for status in ["running", "succeeded"] {
+        let reply = async {
+            for _ in 0..roster.len() + 2 {
+                let (mut stream, _) = run.accept().await.map_err(|_| Fault::Unavailable)?;
+                let request: Value =
+                    serde_json::from_slice(&integrations::read_frame(&mut stream).await?)
+                        .map_err(|_| Fault::Internal)?;
+                let result = match request["method"].as_str() {
+                    Some("capabilities") => {
+                        json!({"schema_version":1,"product":"agent-run","store_id":RUN_STORE})
+                    }
+                    Some("agent_integration") => {
+                        let id = &request["params"]["agent_id"];
+                        let status = if *id == agent(1) { status } else { "succeeded" };
+                        json!({"schema_version":1,"agent":{"agent_id":id,"sequence":1,"status":status,"finished_at":100.5},
+                            "communication":{"state":"unknown","reason":"terminal"}})
+                    }
+                    _ => return Err(Fault::Invalid),
+                };
+                write(
+                    &mut stream,
+                    &json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                )
+                .await?;
+            }
+            Ok::<_, Fault>(())
+        };
+        let (activity, replied) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(stall_activity(&config, &roster), reply)
+        })
+        .await?;
+        replied?;
+        assert_eq!(
+            activity,
+            Some((vec![1; 3], status == "succeeded", Some(100_500)))
+        );
+    }
     Ok(())
 }
