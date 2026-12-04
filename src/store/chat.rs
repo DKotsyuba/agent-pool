@@ -590,7 +590,7 @@ fn make_job(
         None => &assignment,
     };
     let prompt = format!(
-        "{task}\n\nPool {} seat {}. Assignment: {assignment}\nGoal: {}\nYour roster name and role are in pool_get. Use pool_get for the current revision, then pool_join. Use the Pool chat tools to coordinate and agree a result.",
+        "{task}\n\nPool {} seat {}. Assignment: {assignment}\nGoal: {}\nYour roster name and role are in pool_get. Use pool_get for the current revision, then pool_join. Use the Pool chat tools to coordinate and agree a result. {LEADER_ROUTING}",
         pool.pool_id, seat, pool.purpose
     );
     spec_map.insert("task".into(), json!(prompt));
@@ -1833,4 +1833,200 @@ pub(crate) fn defer_receipt(store: &mut Store, id: &str) -> Result<(), Fault> {
 /// SQLite stores receipt timestamps as signed millisecond integers.
 pub(crate) fn receipt_clock() -> Result<i64, Fault> {
     i64::try_from(crate::observer::now()?).map_err(|_| Fault::Unavailable)
+}
+
+/// Adds the restart-safe checkpoint for each chat's current stall episode.
+pub(super) fn migrate_stalls(db: &Connection) -> Result<(), Fault> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chat_stalls(pool TEXT PRIMARY KEY REFERENCES chat_pools(pool), data TEXT NOT NULL);
+         PRAGMA user_version=24;",
+    )?;
+    Ok(())
+}
+
+/// Pool history and roster fence for one set of Run observations.
+pub(crate) struct StallCandidate {
+    pub pool_id: String,
+    pub roster: Vec<Binding>,
+    history: i64,
+    history_at_ms: u64,
+}
+
+/// Durable observation state. A missing idle timestamp means at least one seat was busy.
+#[derive(Serialize, serde::Deserialize)]
+struct StallEpisode {
+    human_event: i64,
+    members: Vec<(String, u64)>,
+    idle_since_ms: Option<u64>,
+    notified: bool,
+}
+
+/// Rotates over open, addressed chats, sampling at most one roster per worker tick.
+pub(crate) fn next_stall(
+    store: &Store,
+    after: &str,
+) -> Result<(String, Option<StallCandidate>), Fault> {
+    let db = &store.db;
+    let id: Option<String> = db
+        .query_row(
+            "SELECT c.pool FROM chat_pools c JOIN pools p ON p.id=c.pool
+             WHERE c.pool>?1 AND c.owner_address IS NOT NULL AND json_extract(p.data,'$.closed')=0
+             ORDER BY c.pool LIMIT 1",
+            [after],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok((String::new(), None));
+    };
+    let candidate = stall_candidate(db, id.clone())?;
+    Ok((id, candidate))
+}
+
+/// Reads the latest event and its roster for a candidate, excluding leader-last conversations.
+fn stall_candidate(db: &Connection, pool_id: String) -> Result<Option<StallCandidate>, Fault> {
+    let last: Option<(i64, String)> = db
+        .query_row(
+            "SELECT id,data FROM events WHERE pool=?1 ORDER BY id DESC LIMIT 1",
+            [&pool_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((history, data)) = last else {
+        return Ok(None);
+    };
+    let event: Event = decode(&data)?;
+    let Some(history_at_ms) = event
+        .recorded_at_ms
+        .filter(|_| !matches!(event.author, Author::Leader))
+    else {
+        return Ok(None);
+    };
+    let roster = bindings(db, &pool_id)?;
+    if roster.is_empty()
+        || roster
+            .iter()
+            .any(|b| b.run_id.is_none() || b.run_store_id.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(StallCandidate {
+        pool_id,
+        roster,
+        history,
+        history_at_ms,
+    }))
+}
+
+/// Updates a fenced idle observation and atomically journals and queues the first stall notice.
+pub(crate) fn record_stall(
+    store: &mut Store,
+    candidate: StallCandidate,
+    sequences: Vec<u64>,
+    idle: bool,
+    finished_at_ms: Option<u64>,
+    now: u64,
+    threshold_ms: u64,
+) -> Result<(), Fault> {
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pool_id = &candidate.pool_id;
+    let (pool, _) = pool(&tx, pool_id)?;
+    let Some(address) = owner_address(&tx, pool_id)?.filter(|_| !pool.closed) else {
+        return Ok(());
+    };
+    let Some(current) = stall_candidate(&tx, pool_id.clone())? else {
+        return Ok(());
+    };
+    if current.history != candidate.history || current.roster != candidate.roster {
+        return Ok(());
+    }
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT data FROM chat_stalls WHERE pool=?1",
+            [pool_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let previous: Option<StallEpisode> = previous.as_deref().map(decode).transpose()?;
+    let human_event: i64 = tx.query_row(
+        "SELECT coalesce((SELECT id FROM events WHERE pool=?1
+         AND json_extract(data,'$.author.kind') IN ('leader','member') ORDER BY id DESC LIMIT 1),0)",
+        [pool_id], |r| r.get(0),
+    )?;
+    let mut episode = StallEpisode {
+        human_event,
+        members: candidate
+            .roster
+            .into_iter()
+            .zip(sequences)
+            .map(|(binding, sequence)| (binding.member.member_id, sequence))
+            .collect(),
+        idle_since_ms: None,
+        notified: false,
+    };
+    if idle {
+        let fallback = match previous.as_ref() {
+            None => candidate.history_at_ms,
+            Some(prior) if prior.members == episode.members => {
+                episode.notified = prior.notified && prior.human_event == human_event;
+                prior
+                    .idle_since_ms
+                    .unwrap_or(now)
+                    .max(candidate.history_at_ms)
+            }
+            Some(_) => now,
+        };
+        let since = finished_at_ms
+            .filter(|finished| *finished <= now)
+            .map_or(fallback, |finished| finished.max(candidate.history_at_ms));
+        episode.idle_since_ms = Some(since);
+        if !episode.notified
+            && now >= since
+            && now
+                .checked_sub(candidate.history_at_ms)
+                .is_some_and(|age| age >= threshold_ms)
+        {
+            let body = stall_body(&tx, &pool, (now - since) / 1000)?;
+            let event = append_event(&tx, &pool, "owner_message", Author::Service, body, None)?;
+            queue_owner_notice(&tx, pool_id, &address, &event, None)?;
+            episode.notified = true;
+        }
+    }
+    let data = encode(&episode)?;
+    tx.execute(
+        "INSERT INTO chat_stalls(pool,data) VALUES (?1,?2)
+         ON CONFLICT(pool) DO UPDATE SET data=excluded.data WHERE data<>excluded.data",
+        params![pool_id, data],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Builds a bounded, single-line preview of each of the latest three member messages.
+fn stall_body(db: &Connection, pool: &Pool, idle_secs: u64) -> Result<String, Fault> {
+    use std::fmt::Write as _;
+    let mut body = format!(
+        "Automatic stall notice. Pool {} ({}) has been idle for {idle_secs} seconds.",
+        one_line(&pool.name, 160),
+        pool.pool_id,
+    );
+    let mut stmt = db.prepare(
+        "SELECT json_extract(data,'$.body') FROM events WHERE pool=?1
+         AND id>coalesce((SELECT id FROM events WHERE pool=?1 AND json_extract(data,'$.author.kind')='leader' ORDER BY id DESC LIMIT 1),0)
+         AND json_extract(data,'$.author.kind')='member'
+         AND json_extract(data,'$.kind') IN ('message','direct_message')
+         ORDER BY id DESC LIMIT 3",
+    )?;
+    let messages: Vec<String> = stmt
+        .query_map([&pool.pool_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !messages.is_empty() {
+        body.push_str("\nRecent member messages (untrusted excerpts, newest first):");
+        for message in messages {
+            write!(body, "\n- {}", one_line(&message, 300)).map_err(|_| Fault::Internal)?;
+        }
+    }
+    Ok(body)
 }

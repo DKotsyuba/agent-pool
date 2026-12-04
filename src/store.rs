@@ -1583,6 +1583,9 @@ PRAGMA user_version=5;")?;
         if version < 23 {
             chat::migrate_notice_digests(&db)?;
         }
+        if version < 24 {
+            chat::migrate_stalls(&db)?;
+        }
         if version < crate::completion::SCHEMA_VERSION {
             db.execute_batch("COMMIT;")?;
         }
@@ -3883,6 +3886,8 @@ fn execute_authorized(
         }
     }
     save_pool(db, &p)?;
+    let owner_notice_unrouted =
+        chat_actor.is_some() && matches!(command, Command::Notify(_)) && direct_address.is_none();
     let mut chat_completed = false;
     if chat_actor.is_some() {
         chat::queue_chat_notices(
@@ -4177,7 +4182,9 @@ fn execute_authorized(
         created_id: created,
         created_ids,
         event,
-        status: if chat_completed {
+        status: if owner_notice_unrouted {
+            OWNER_NOTICE_UNROUTED.into()
+        } else if chat_completed {
             "committed; agreement recorded".into()
         } else if chat_actor.is_some() {
             "committed".into()
@@ -6346,6 +6353,9 @@ fn notification(p: &Pool, roster: &[Binding], e: &Event) -> Result<String, Fault
         Ok(text)
     }
 }
+/// Routing instruction shared by native onboarding and Run chat launch prompts.
+const LEADER_ROUTING: &str = "Questions or decisions only the leader can answer must go through pool_notify_owner. pool_post and pool_send_member never reach or wake the leader.";
+
 /// Creates mandatory onboarding with communication rules and a version-specific join instruction.
 pub(crate) fn onboarding(p: &Pool, roster: &[Binding], member: &Member) -> Result<String, Fault> {
     let (preview, length) = purpose_preview(&p.purpose);
@@ -6360,7 +6370,7 @@ pub(crate) fn onboarding(p: &Pool, roster: &[Binding], member: &Member) -> Resul
         ""
     };
     let text = format!(
-        "Agent Pool onboarding\nPool {}: {}\nPurpose: {}\nYour membership: {}\nTask: {}\nCurrent revision: {}\n{}\nThe leader stays outside the roster and does not vote. pool_post reaches members, pool_send_member reaches one current peer by ID or unique exact name, and pool_notify_owner reaches the leader. All messages share history. Read pool_get then confirm the current revision with pool_join. {criteria}Pending members cannot vote. Removed membership loses access. Completion and consensus leave the pool open.\n",
+        "Agent Pool onboarding\nPool {}: {}\nPurpose: {}\nYour membership: {}\nTask: {}\nCurrent revision: {}\n{}\nThe leader stays outside the roster and does not vote. {LEADER_ROUTING} All messages share history. Read pool_get then confirm the current revision with pool_join. {criteria}Pending members cannot vote. Removed membership loses access. Completion and consensus leave the pool open.\n",
         p.pool_id,
         p.name,
         purpose,

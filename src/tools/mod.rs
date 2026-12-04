@@ -144,7 +144,7 @@ pub(crate) fn chat_definitions(names: &[&str], member: bool) -> Vec<Value> {
                 tool["description"] = json!("Vote on the exact proposal_id and roster_key. For free-text criteria, omit checks and provide evidence for ready or block. For structured acceptance, ready requires one check per exact ID from pool_get section=criteria. Status must be met or unmet. Block may omit checks and revoke must omit them.");
                 tool["inputSchema"]["properties"]["checks"]["items"]["properties"]["criterion_id"]["pattern"] = json!("^[A-Za-z0-9_.-]+$");
             }
-            "pool_send_member" => tool["description"] = json!("Send to an exact current member ID or unique exact roster name in member_id. History is visible to the sender, recipient and authorized leaders."),
+            "pool_send_member" => tool["description"] = json!("Send to an exact current member ID or unique exact roster name in member_id. History is visible to the sender, recipient and authorized leaders. pool_send_member never reaches or wakes the leader. Use pool_notify_owner for leader-only questions or decisions."),
             _ => {}
         }
         if member && *name != "pool_get" {
@@ -301,7 +301,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "pool_post",
-            "Post to the shared history, which every member can read. Without notify, every current member except the sender is woken. notify limits the wake to the listed exact member IDs, roster names or roles; the notice and history show that audience. Leader posts always wake everyone. Leader is not automatically notified. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part.",
+            "Post to the shared history, which every member can read. Without notify, every current member except the sender is woken. notify limits the wake to the listed exact member IDs, roster names or roles; the notice and history show that audience. Leader posts always wake everyone. pool_post never reaches or wakes the leader. Use pool_notify_owner for questions or decisions only the leader can answer. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part.",
             mutation(
                 json!({"body":string(8192),"notify":{"type":"array","minItems":1,"maxItems":crate::domain::MAX_MEMBERS,"items":string(160),"description":"Members to wake: exact current member IDs, roster names or roles. Omit to wake everyone. Ignored for leader posts."}}),
                 &["body"],
@@ -310,7 +310,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "pool_send_member",
-            "Deliver to one exact current membership ID or unique exact roster name in member_id and record shared history. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part. Removed IDs are never redirected.",
+            "Deliver to one exact current membership ID or unique exact roster name in member_id and record shared history. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part. Removed IDs are never redirected. pool_send_member never reaches or wakes the leader. Use pool_notify_owner for leader-only questions or decisions.",
             mutation(
                 json!({"member_id":string(128),"body":string(8192)}),
                 &["member_id", "body"],
@@ -319,7 +319,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "pool_notify_owner",
-            "Confirmed member explicitly notifies the external leader. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part.",
+            "Confirmed members must use pool_notify_owner for questions or decisions only the leader can answer. Without a leader address, the message is recorded and nobody is woken. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part.",
             mutation(json!({"body":string(8192)}), &["body"]),
             false,
         ),
@@ -474,6 +474,8 @@ pub fn present(reply: Result<Reply, Fault>, templates: &Templates) -> CallToolRe
         }}),
     };
     let text=rendered.unwrap_or_else(|_|match reply{
+        Ok(Reply::Receipt(r)) if r.status == crate::domain::OWNER_NOTICE_UNROUTED =>
+            format!("COMMITTED pool {} revision={} event={}; no leader address: nobody will be woken. Presentation degraded. Use pool_get; do not create a new request_key.",r.pool_id,r.revision,r.event.event_id),
         Ok(Reply::Receipt(r))=>format!("COMMITTED pool {} revision={} event={}; presentation degraded. Use pool_get; do not create a new request_key.",r.pool_id,r.revision,r.event.event_id),
         Ok(Reply::Pending{pool_id,request_key})=>format!("PENDING pool {pool_id} request {request_key}; presentation degraded. Retry the identical key with fresh proof."),
         Ok(Reply::View(v))|Ok(Reply::OwnerView{view:v,..})=>format!("READ COMPLETED pool {} revision={}; presentation degraded, content omitted. Retry the same section and cursor; no mutation occurred.",v.pool.pool_id,v.pool.revision),

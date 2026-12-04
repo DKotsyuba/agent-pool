@@ -52,6 +52,9 @@ pub struct Config {
     /// Globally permit quota-triggered chat seat recovery. Defaults to true.
     #[serde(default = "crate::chat_recovery::enabled_by_default")]
     pub auto_resume: bool,
+    /// Minimum idle time for an automatic chat owner notice, in seconds.
+    #[serde(default = "default_stall_threshold_secs")]
+    pub stall_threshold_secs: u32,
     /// Lifetime of a newly frozen ordinary Bridge publication, in seconds.
     #[serde(default = "default_notice_ttl_secs")]
     pub notice_ttl_secs: u32,
@@ -258,6 +261,10 @@ pub struct ManagedRunTransport {
 pub(crate) const fn default_notice_ttl_secs() -> u32 {
     86_400
 }
+/// Returns the default 20-minute chat stall threshold.
+pub(crate) const fn default_stall_threshold_secs() -> u32 {
+    20 * 60
+}
 impl Config {
     /// Reads a bounded TOML file and rejects relative paths, unknown keys and incomplete grants.
     /// Does not connect, create files, infer identities or modify endpoint permissions.
@@ -289,6 +296,7 @@ impl Config {
             }
         }
         if config.notice_ttl_secs == 0
+            || config.stall_threshold_secs == 0
             || config.bridge_producer_id.is_empty()
             || config.bridge_producer_id.len() > 128
             || config.bridge_audience.is_empty()

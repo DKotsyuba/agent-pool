@@ -60,6 +60,13 @@ These mappings never appear in participant events, errors, receipts or notificat
 Shared history includes direct and owner messages, while delivery audiences differ:
 posts go to members, direct messages to one member, explicit owner messages to the
 external owner. The sender's tool receipt replaces its own extra wakeup.
+A chat owner message without a bound address is recorded and its receipt reports
+that nobody will be woken. On its resident outbox tick, Pool checks open chats with
+a bound address and uses Run execution state to detect idle seats. When all seats
+are idle and the latest history event is old enough and is from someone other than
+the owner, Pool queues one automatic owner message with recent member excerpts.
+The `stall_threshold_secs` setting defaults to 1200. The idle episode and notice
+are persisted together so restarting Pool does not repeat the notice.
 For ordinary Run chat starts, owner ingress persists the kernel starter UID in
 schema v20. A matching peer can bind one native session through
 `pool_bind_owner_v1` using the configured Bridge host and UID-scoped harness

@@ -4762,6 +4762,7 @@ async fn work(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut observation_cursor = 0;
     let mut chat_cursor = String::new();
+    let mut stall_cursor = String::new();
     let mut recovery = crate::chat_recovery::Schedule::default();
     // P3 enrollment reconciliation: rotating cursor, backoff and a per-pass budget.
     let mut enrollment_schedule = enrollment_dispatch::Schedule::default();
@@ -4775,6 +4776,7 @@ async fn work(
             _ = interval.tick() => (),
         }
         crate::chat::reconcile(&config, &store, &mut chat_cursor).await?;
+        crate::chat::check_stall(&config, &store, &mut stall_cursor).await?;
         recover_managed(&config, &store, &stopped, &activity).await?;
         if config.managed_run_transport.is_some() {
             let pool_store = stored(&store, |store| store.managed_store_id()).await?;
@@ -5161,6 +5163,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -6069,6 +6072,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -6220,6 +6224,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -6333,6 +6338,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -6631,6 +6637,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -6894,6 +6901,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -7023,6 +7031,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -7312,6 +7321,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -8256,6 +8266,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -8476,6 +8487,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -8992,6 +9004,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -9122,6 +9135,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: Some(crate::config::ManagedRunReader {
                 executable,
@@ -11655,6 +11669,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -12575,6 +12590,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -12688,6 +12704,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
@@ -13431,6 +13448,7 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
