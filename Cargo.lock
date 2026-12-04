@@ -3,9 +3,18 @@
 version = 4
 
 [[package]]
-name = "agent-pool"
-version = "0.4.3"
+name = "agent-mcp-names"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=e9363cfea62b7930267d64bd30245969fb9a88d7#e9363cfea62b7930267d64bd30245969fb9a88d7"
 dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "agent-pool"
+version = "0.4.4"
+dependencies = [
+ "agent-mcp-names",
  "bridge-sdk",
  "chrono",
  "clap",
@@ -384,7 +393,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "family-delivery"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "fs2",
  "serde",
@@ -668,7 +677,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "mcp-presentation"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "minijinja",
  "serde",
@@ -749,9 +758,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1503,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "clap",
  "family-delivery",

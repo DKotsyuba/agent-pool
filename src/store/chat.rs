@@ -573,7 +573,9 @@ fn make_job(
     }
     crate::domain::assignment(role, role, &assignment)?;
     let mut binding = new_binding(pool, role, role, &assignment, None);
-    binding.member.name = names::generated_name(&pool.pool_id, &binding.member.member_id);
+    // Run assigns the lineage root only at admission; until then the seat shows a
+    // provisional name derived from its own member ID.
+    binding.member.name = agent_mcp_names::name(&binding.member.member_id);
     let seat = &binding.member.member_id;
     let store_id: String = db.query_row(
         "SELECT store_id FROM inventory_source WHERE singleton=1",
@@ -588,10 +590,8 @@ fn make_job(
         None => &assignment,
     };
     let prompt = format!(
-        "{task}\n\nPool {} seat {}. Assignment: {assignment}\nGoal: {}\nUse pool_get for the current revision, then pool_join. Use the Pool chat tools to coordinate and agree a result.",
-        pool.pool_id,
-        member_label(&binding.member),
-        pool.purpose
+        "{task}\n\nPool {} seat {}. Assignment: {assignment}\nGoal: {}\nYour roster name and role are in pool_get. Use pool_get for the current revision, then pool_join. Use the Pool chat tools to coordinate and agree a result.",
+        pool.pool_id, seat, pool.purpose
     );
     spec_map.insert("task".into(), json!(prompt));
     spec_map.insert(
@@ -751,6 +751,13 @@ pub(crate) fn replace(store: &mut Store, input: ReplaceSeat) -> Result<ChatBatch
     Ok(batch)
 }
 
+/// Name a chat seat shows once Run admitted it: the Run display name when the
+/// orchestrator set one and Pool knows it, else the generated name of the Run
+/// lineage-root agent ID. Pool does not read Run display names today.
+fn seat_name(run_display_name: Option<&str>, run_agent_id: &str) -> String {
+    agent_mcp_names::display(run_display_name, run_agent_id)
+}
+
 /// Freezes the Run database identity before a first possible submission.
 pub(crate) fn fence(
     store: &mut Store,
@@ -778,13 +785,20 @@ pub(crate) fn admitted(
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (job, row) in batch.jobs.iter().zip(rows) {
         let (mut binding, current) = binding_any(&tx, &job.member_id)?;
-        if binding.run_id.is_some() && binding.run_id.as_deref() != Some(&row.agent_id) {
+        let first_admission = binding.run_id.is_none();
+        if !first_admission && binding.run_id.as_deref() != Some(&row.agent_id) {
             return Err(Fault::Conflict);
         }
         binding.run_id = Some(row.agent_id);
         binding.run_sequence = Some(row.sequence);
         binding.run_execution_ref = Some(row.execution_ref);
         binding.run_store_id = batch.run_store.clone();
+        // A new chat seat takes the stack-wide name of the Run lineage root it
+        // runs as, so Pool, Run and Hub agree. Only the first installed admission
+        // renames, so seats admitted before keep their stored name.
+        if let (true, Some(run_agent_id)) = (first_admission, binding.run_id.as_deref()) {
+            binding.member.name = seat_name(None, run_agent_id);
+        }
         save_binding(&tx, &binding, current)?;
     }
     tx.execute(

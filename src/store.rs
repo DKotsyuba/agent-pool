@@ -1,7 +1,6 @@
 //! Single-writer SQLite state machine. Transactions commit business state and delivery intents together.
 pub(crate) mod chat;
 pub(crate) mod chat_recovery;
-mod names;
 use crate::{domain::*, integrations::PinReleaseToken};
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};

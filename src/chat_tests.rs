@@ -297,6 +297,116 @@ async fn install(store: &SharedStore, batch: &state::ChatBatch) -> Result<(), Fa
     .await
 }
 
+async fn stored_seat_name(
+    store: &SharedStore,
+    seat: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let seat = seat.to_owned();
+    stored(store, move |store| {
+        Ok(crate::store::binding_any(store.test_db(), &seat)?
+            .0
+            .member
+            .name)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The shared crate reproduces the three vectors of Pool's former local copy.
+#[test]
+fn chat_name_parity_vectors() {
+    use agent_mcp_names::{display, name};
+    assert_eq!(name("example/claude/default/session"), "Shaded Snow");
+    assert_eq!(name("example/codex/default/session"), "Elastic Glade");
+    assert_eq!(name("pool-a/member-1"), "Beaded Cube");
+    assert_eq!(display(Some("  Given  "), "pool-a/member-1"), "Given");
+    assert_eq!(display(Some("   "), "pool-a/member-1"), "Beaded Cube");
+    assert_eq!(display(None, "pool-a/member-1"), "Beaded Cube");
+}
+
+/// A new chat seat is named from the Run lineage root it runs as, once and only
+/// on its first installed admission; earlier seats keep their stored name.
+#[tokio::test]
+async fn chat_seat_name_follows_run_lineage_root() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    let batch = reserve(&store, None).await?;
+    // Run has not admitted the lineage yet: the seat shows its provisional name.
+    for job in &batch.jobs {
+        assert_eq!(
+            stored_seat_name(&store, &job.member_id).await?,
+            agent_mcp_names::name(&job.member_id)
+        );
+    }
+    install(&store, &batch).await?;
+    for (index, job) in batch.jobs.iter().enumerate() {
+        assert_eq!(
+            stored_seat_name(&store, &job.member_id).await?,
+            agent_mcp_names::name(&agent(index)),
+            "seat {index}"
+        );
+    }
+    // An identical receipt replay must not touch the name stored before.
+    let seat = batch.jobs[0].member_id.clone();
+    stored(&store, move |store| {
+        let (mut binding, current) = crate::store::binding_any(store.test_db(), &seat)?;
+        binding.member.name = "Kept Name".into();
+        crate::store::save_binding(store.test_db(), &binding, current)?;
+        Ok(())
+    })
+    .await?;
+    install(&store, &batch).await?;
+    assert_eq!(
+        stored_seat_name(&store, &batch.jobs[0].member_id).await?,
+        "Kept Name"
+    );
+    assert_eq!(
+        stored_seat_name(&store, &batch.jobs[1].member_id).await?,
+        agent_mcp_names::name(&agent(1))
+    );
+    Ok(())
+}
+
+/// Managed seats named by their owner keep that name.
+#[tokio::test]
+async fn chat_managed_seat_keeps_owner_name() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    stored(&store, |store| {
+        let actor = crate::domain::Actor::verified("legacy owner".into(), "legacy", "owner")?;
+        let Reply::Receipt(created) = store.execute(
+            &actor,
+            &Command::Create(Create {
+                request_key: "managed".into(),
+                name: "Managed".into(),
+                purpose: "Persistent pool".into(),
+                acceptance: None,
+            }),
+        )?
+        else {
+            return Err(Fault::Internal);
+        };
+        let command = command(
+            "pool_add",
+            json!({"pool_id":created.pool_id,"expected_revision":1,
+            "request_key":"managed-seat","address":"test/codex/route/managed",
+            "name":"Owner Chosen","role":"review","task":"Review"}),
+        )?;
+        let Reply::Receipt(added) = store.execute(&actor, &command)? else {
+            return Err(Fault::Internal);
+        };
+        let seat = added.created_id.ok_or(Fault::Internal)?;
+        assert_eq!(
+            crate::store::binding_any(store.test_db(), &seat)?
+                .0
+                .member
+                .name,
+            "Owner Chosen"
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 /// Member authorization, filtered durable history, unanimous agreement, and owner recovery.
 #[tokio::test]
 async fn chat_mixed_profiles_complete_without_owner_address()
