@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.4.4
+
 ### Changed
 
 - Display names now come from the shared `agent-mcp-names` crate instead of a local copy, with the same vectors. A new chat seat takes its name from the Run lineage-root agent ID once Run admits it, so Pool, Run and Hub show the same name; until then it shows a provisional name. Seats admitted earlier and managed pools keep their stored names. Launch prompts name the seat by member ID and point to `pool_get` for the roster name.
