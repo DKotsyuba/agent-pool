@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.4.5
+
 - Open chats with a leader address send one automatic stall notice per episode when all members are idle and the latest non-leader history event is at least 20 minutes old by default.
 - Onboarding and tool descriptions direct leader-only questions to `pool_notify_owner`. Its receipt reports when no leader address is available.
 
