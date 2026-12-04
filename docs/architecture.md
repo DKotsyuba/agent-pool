@@ -1199,9 +1199,13 @@ the relay. A retired seat cannot read or write even on an exact retry, and
 closing a pool revokes all seats. Direct history is restricted to the sender,
 recipient and authorized owners. Owner messages are visible to their sender and
 authorized owners. The durable outbox publishes member notices through Bridge.
-New chat seats store a stable display name derived from the pool ID and member
-ID, with the Run profile as their role. Existing seats and managed pools keep
-their stored names. Message notices use the journal author ID to look up the
+Display names come from the shared `agent-mcp-names` crate, the one naming
+system for the stack. A new chat seat shows a provisional name derived from its
+member ID until Run admits it. Its first installed admission renames it to the
+generated name of the Run lineage-root agent ID, the same name Run and Hub show
+for that agent, with the Run profile as its role; Pool does not read Run display
+names, so the generated form is used. An identical receipt replay never renames.
+Seats admitted before and managed pools keep their stored names. Message notices use the journal author ID to look up the
 sender's name and role. In chat and managed pools, `pool_send_member` accepts an
 exact current member ID or a unique exact roster name in `member_id`. Delivery
 and history use the resolved ID. Recipient errors list the matching current IDs.
