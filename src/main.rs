@@ -178,7 +178,11 @@ enum Commands {
 #[derive(Subcommand)]
 enum ContractCommand {
     /// Print the authoritative embedded tool registry.
-    Export,
+    Export {
+        /// Select the ordinary chat owner catalog.
+        #[arg(long)]
+        owner: bool,
+    },
     /// Print currently incomplete tool names.
     Readiness,
 }
@@ -283,7 +287,7 @@ impl ServerHandler for Handler {
         if self.owner.is_some() {
             return ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
                 .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-                .with_instructions("Use pool_start for ordinary Run agents working toward one shared result. Any authorized owner can inspect and manage chats. Repeat uncertain mutations with the identical request_key and intent.");
+                .with_instructions("Use pool_start for ordinary Run agents working toward one shared result and pool_add_members to add fresh seats. Any authorized owner can inspect and manage chats. Repeat uncertain mutations with the identical request_key and intent.");
         }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
@@ -536,7 +540,10 @@ async fn main() -> ExitCode {
             }
         }
         Commands::Contract {
-            command: ContractCommand::Export,
+            command: ContractCommand::Export { owner: true },
+        } => print_json(chat::owner_tools()),
+        Commands::Contract {
+            command: ContractCommand::Export { owner: false },
         } => match Handler::new(None) {
             Ok(h) => print_json(h.catalog),
             Err(e) => {

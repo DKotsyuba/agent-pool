@@ -1090,6 +1090,7 @@ async fn chat_owner_stdio_catalog() {
             "pool_post",
             "pool_send_member",
             "pool_replace",
+            "pool_add_members",
             "pool_close",
             "pool_completion_get"
         ]

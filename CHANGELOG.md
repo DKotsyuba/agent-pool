@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Authorized chat owners can use `pool_add_members` to launch more ordinary Run seats in an open pool. New seats follow the existing onboarding flow and appear in shared history when they join. Open proposals keep their original voters.
+
 ## 0.4.5
 
 - Open chats with a leader address send one automatic stall notice per episode when all members are idle and the latest non-leader history event is at least 20 minutes old by default.

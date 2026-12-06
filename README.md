@@ -175,6 +175,7 @@ and retrieve legacy completions. The resident UID cannot use owner ingress.
 | `pool_get` | Read the goal, current roster, admission/join/process states, votes and result status. Select `history` for journal pages. |
 | `pool_post`, `pool_send_member` | Broadcast or send to one exact current seat. Owner posts always wake every seat. |
 | `pool_replace` | Retire a seat and launch a fresh seat at the expected pool revision. Returns the prior Run ID when there was an admission. |
+| `pool_add_members` | Add fresh seats to an open chat at the expected revision. Uses the same ordered `{assignment, spec}` entries as `pool_start`, within the 20-seat pool limit. |
 | `pool_close` | Close the chat and revoke seat authority. Use Run for cancellation. |
 | `pool_completion_get` | Read the agreed result by pool ID. For historical managed records, select `section=content` and page with `after`. |
 
@@ -191,9 +192,11 @@ section=criteria` and send one check per exact criterion ID for ready. Each
 check has `criterion_id`, `status` (`met` or `unmet`), and `evidence`.
 
 Run supplies member identity through its ordinary worker MCP. Choose each worker's
-wakeable profile such as `implement` or `review`. Pool refuses `research` for both
-start and replacement because it cannot receive pool chat notices. The owner
-`pool_get` overview includes up to five recently retired seats and reports
+wakeable profile such as `implement` or `review`. Pool refuses `research` for
+start, replacement and addition because it cannot receive pool chat notices.
+An added seat appears in the roster right away and confirms membership with
+`pool_join` after admission. The open vote keeps its existing electorate.
+The owner `pool_get` overview includes up to five recently retired seats and reports
 the latest notice status and earlier failure count per seat. It flags current
 seats with messages held by Bridge for over ten minutes. Use `section=members`
 to page through all current and retired chat seats. For each continuation, pass the previous page’s `next` as

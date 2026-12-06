@@ -26,13 +26,14 @@ const MEMBER_TOOLS: [&str; 7] = [
     "pool_propose",
     "pool_vote",
 ];
-const OWNER_TOOLS: [&str; 8] = [
+const OWNER_TOOLS: [&str; 9] = [
     "pool_start",
     "pool_list",
     "pool_get",
     "pool_post",
     "pool_send_member",
     "pool_replace",
+    "pool_add_members",
     "pool_close",
     "pool_completion_get",
 ];
@@ -96,6 +97,15 @@ pub(crate) struct ReplaceSeat {
     pub change: crate::domain::Change,
     pub member_id: String,
     pub member: StartMember,
+}
+
+/// Appends an ordered batch of ordinary Run seats to an existing chat.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddMembers {
+    #[serde(flatten)]
+    pub change: crate::domain::Change,
+    pub members: Vec<StartMember>,
 }
 
 #[derive(Deserialize)]
@@ -446,7 +456,10 @@ fn present(result: Result<ChatReply, Fault>, templates: &Templates) -> CallToolR
         Ok(reply) => {
             let is_error = matches!(&reply, ChatReply::Launch { state, .. } if matches!(state.as_str(), "refused" | "cancelled" | "not_launched"));
             let text = templates.render("chat", &reply).unwrap_or_else(|_| match &reply {
-                ChatReply::Launch { pool_id, revision, state, request_key, old_agent_id, owner_binding_hint, .. } => format!("Pool {pool_id} revision={revision} admission={state}. Request key {request_key}. Read pool_get for current admission. Prior Run ID: {old_agent_id:?}{}", owner_binding_hint.map_or_else(String::new, |hint| format!("\n{hint}"))),
+                ChatReply::Launch { pool_id, revision, state, request_key, old_agent_id, owner_binding_hint, seats } => {
+                    let ids = seats.iter().map(|seat| seat.id.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("Pool {pool_id} revision={revision} admission={state}. Request key {request_key}. Seat IDs: {ids}. Read pool_get for current admission. Prior Run ID: {old_agent_id:?}{}", owner_binding_hint.map_or_else(String::new, |hint| format!("\n{hint}")))
+                }
                 ChatReply::OwnerBound => "Leader binding saved.".into(),
                 _ => "READ COMPLETED; presentation degraded. Repeat the read with the same cursor.".into(),
             });
@@ -602,22 +615,20 @@ async fn owner_call(
             .await?;
             ChatReply::OwnerBound
         }
-        "pool_start" | "pool_replace" => {
+        "pool_start" | "pool_replace" | "pool_add_members" => {
             let is_start = request.tool == "pool_start";
             let routed_uid = config
                 .owner_ingress
                 .as_ref()
                 .filter(|ingress| ingress.has_route(uid))
                 .map(|_| uid);
-            let batch = stored(store, move |store| {
-                if is_start {
-                    state::start(store, parse(request.arguments)?, uid)
-                } else {
-                    state::replace(store, parse(request.arguments)?)
-                }
-            })
-            .await?;
             stored(store, move |store| {
+                let batch = match request.tool.as_str() {
+                    "pool_start" => state::start(store, parse(request.arguments)?, uid)?,
+                    "pool_replace" => state::replace(store, parse(request.arguments)?)?,
+                    "pool_add_members" => state::add_members(store, parse(request.arguments)?)?,
+                    _ => return Err(Fault::Internal),
+                };
                 state::launch_read(store, &batch, is_start, routed_uid)
             })
             .await?

@@ -564,29 +564,42 @@ impl Project {
         }
         run(&self.root, "cargo", &args)
     }
-    fn catalog(&self) -> Result<Value> {
-        self.build(false)?;
+    /// Reads the registry from the same binary used by the selected MCP ingress.
+    fn catalog(&self, owner: bool) -> Result<Value> {
         let binary = self.binary(false);
+        let mut args = vec!["contract", "export"];
+        if owner {
+            args.push("--owner");
+        }
         Ok(serde_json::from_slice(&capture(
             &self.root,
             binary.to_str().ok_or("non-UTF8 binary path")?,
-            &["contract", "export"],
+            &args,
             10,
         )?)?)
     }
     fn contract(&self, update: bool) -> Result<()> {
-        let catalog = self.catalog()?;
-        let path = self.root.join("schemas/tools.json");
-        check_destination(&self.root, Path::new("schemas/tools.json"))?;
-        if update {
-            fs::write(
-                path,
-                format!("{}\n", serde_json::to_string_pretty(&catalog)?),
-            )?;
-        } else {
-            let snapshot: Value = serde_json::from_slice(&fs::read(path)?)?;
-            if catalog != snapshot {
-                return Err("contract drift: review cargo xtask contract update".into());
+        self.build(false)?;
+        for (owner, name) in [
+            (false, "schemas/tools.json"),
+            (true, "schemas/owner-tools.json"),
+        ] {
+            let catalog = self.catalog(owner)?;
+            let path = self.root.join(name);
+            check_destination(&self.root, Path::new(name))?;
+            if update {
+                fs::write(
+                    path,
+                    format!("{}\n", serde_json::to_string_pretty(&catalog)?),
+                )?;
+            } else {
+                let snapshot: Value = serde_json::from_slice(&fs::read(path)?)?;
+                if catalog != snapshot {
+                    return Err(format!(
+                        "{name}: contract drift: review cargo xtask contract update"
+                    )
+                    .into());
+                }
             }
         }
         Ok(())
@@ -730,14 +743,17 @@ impl Project {
         check_destination(&self.root, Path::new("src/tools/mod.rs"))?;
         let registry_path = self.root.join("src/tools/mod.rs");
         let mut registry = fs::read_to_string(&registry_path)?;
-        if self
-            .catalog()?
-            .as_array()
-            .ok_or("catalog not array")?
-            .iter()
-            .any(|t| t["name"] == name)
-        {
-            return Err("tool already exists".into());
+        self.build(false)?;
+        for owner in [false, true] {
+            if self
+                .catalog(owner)?
+                .as_array()
+                .ok_or("catalog not array")?
+                .iter()
+                .any(|t| t["name"] == name)
+            {
+                return Err("tool already exists".into());
+            }
         }
         let source = include_str!("../templates/tool.rs.txt")
             .replace("@@TOOL@@", name)

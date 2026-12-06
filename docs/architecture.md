@@ -228,6 +228,8 @@ owner; ordinary conversation and consensus do not subscribe the owner to deliver
 One open proposal freezes result, criteria and confirmed membership/assignments.
 An explicit replacement at the current revision archives the prior open proposal
 and its votes as stale, then requires fresh votes on the new result and criteria.
+In ordinary chats, adding and onboarding seats keeps an open proposal and its
+original electorate intact.
 Only those members vote. Pools created without `acceptance` retain the original
 single-evidence vote contract. Passing `acceptance` enables immutable structured
 criteria; an empty array selects `[{"id":"goal","text":"The stated goal is met."}]`.
@@ -238,8 +240,8 @@ exactly one check for every criterion. Each check has `criterion_id`, `status`
 16384 bytes. Missing, extra, duplicate or invalid checks are rejected before a
 write. A complete vote with an unmet check is recorded but does not count toward
 agreement. Block may omit checks and revoke must omit them. Unanimous valid ready
-votes accept a decision. Membership/assignment changes stale an open
-proposal; accepted decisions are independently archived and immutable. No vote,
+votes accept a decision. Other membership and assignment changes stale an open
+proposal. Accepted decisions are independently archived and immutable. No vote,
 completion or observation closes a pool automatically.
 
 The current roster is limited to 20 pending/confirmed members. Names, roles and tasks
@@ -1319,6 +1321,19 @@ event in the same transaction. A sole seat qualifies on proposal opening. A comp
 The agreement records member consensus and Run continues to report process
 outcomes separately. Observer `completion_get` with section `header` returns the
 agreement for its exact ID; managed records retain their existing format.
+
+An authorized owner can call `pool_add_members` to append an ordered batch of
+fresh Run seats to an open, incomplete chat. It shares the 20-seat bound,
+single pending batch, Run store fence and onboarding flow of chat start and
+replacement. The batch kind uses value 2 in the existing integer
+`chat_batches.is_start` column. Existing start and replacement rows keep their
+original meaning. New seats appear at reservation, and each actual join is
+shared in history and sent to the initiating leader through the durable outbox.
+Late owner binding includes these events in the existing bounded backlog.
+A definitive Run refusal retires the added seats in an open, incomplete chat.
+If the frozen voters finish their agreement during admission, receipt-only
+recovery continues and a late confirmed seat receives the completion notice.
+See [Add members to an existing chat pool](add-members.md).
 
 ### Frontend catalog freshness
 

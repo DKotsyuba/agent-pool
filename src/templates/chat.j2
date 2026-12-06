@@ -47,6 +47,7 @@ Next after={{ next }}
 Leader binding saved.
 {% elif view == "launch" %}
 Pool {{ pool_id }} revision={{ revision }} admission={{ state }}
+Request key {{ request_key }}
 {% if owner_binding_hint %}
 {{ owner_binding_hint }}
 {% endif %}

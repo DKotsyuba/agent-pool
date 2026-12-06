@@ -3675,14 +3675,27 @@ fn execute_authorized(
                 b.actor = Some(actor.key.clone());
             }
             b.member.state = MemberState::Active;
-            target = Some(b.member.member_id.clone());
             save_binding(db, b, true)?;
-            stale(&mut p);
-            (
-                "member_joined",
-                String::from("Member confirmed the current onboarding snapshot."),
-                true,
-            )
+            if chat_actor.is_some() && chat::is_added_seat(db, pid, &b.member.member_id)? {
+                (
+                    "seat_joined",
+                    format!(
+                        "{} joined as {} (seat {}).",
+                        brief(&b.member.name, 80),
+                        brief(&b.member.role, 160),
+                        b.member.member_id,
+                    ),
+                    true,
+                )
+            } else {
+                target = Some(b.member.member_id.clone());
+                stale(&mut p);
+                (
+                    "member_joined",
+                    String::from("Member confirmed the current onboarding snapshot."),
+                    true,
+                )
+            }
         }
         Command::Post(x) => (
             "message",

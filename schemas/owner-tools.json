@@ -1,0 +1,594 @@
+[
+  {
+    "description": "Create a shared chat and start ordinary Run agents. Read pool_get for Run admission while the resident reconciles receipts.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance": {
+          "description": "Structured acceptance criteria. Omit for free-text criteria.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "description": "Unique criterion ID.",
+                "maxLength": 32,
+                "minLength": 1,
+                "type": "string"
+              },
+              "text": {
+                "description": "Condition that must be checked.",
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "type": "object"
+          },
+          "maxItems": 10,
+          "type": "array"
+        },
+        "auto_resume": {
+          "default": true,
+          "description": "Automatically resume eligible failed seats when quota recovers.",
+          "type": "boolean"
+        },
+        "members": {
+          "description": "Members in requested roster order.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "assignment": {
+                "description": "Work assigned to the new seat.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "spec": {
+                "description": "Run start specification for this member.",
+                "properties": {
+                  "effort": {
+                    "description": "Optional reasoning effort for the model.",
+                    "type": "string"
+                  },
+                  "model": {
+                    "description": "Model selected for the new execution.",
+                    "type": "string"
+                  },
+                  "profile": {
+                    "description": "Run profile for the new execution.",
+                    "type": "string"
+                  },
+                  "provider": {
+                    "description": "Run provider for the new execution.",
+                    "type": "string"
+                  },
+                  "task": {
+                    "description": "Work assigned to the member.",
+                    "type": "string"
+                  },
+                  "workdir": {
+                    "description": "Working directory for the new execution.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "provider",
+                  "model",
+                  "profile",
+                  "workdir"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "assignment",
+              "spec"
+            ],
+            "type": "object"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "name": {
+          "description": "Human-readable label.",
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        },
+        "owner_address": {
+          "description": "Optional initiating leader Bridge address for notices.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "Shared goal for the pool.",
+          "maxLength": 8192,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_key",
+        "name",
+        "purpose",
+        "members"
+      ],
+      "type": "object"
+    },
+    "name": "pool_start"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List pools across all leaders. Continue with the exact after cursor.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Exclusive continuation cursor from the previous page of this section.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "state": {
+          "description": "Pool lifecycle filter.",
+          "enum": [
+            "open",
+            "completed",
+            "closed"
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "pool_list"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read a compact overview or select history, members, proposal, votes, criteria or content. Use the exact next cursor for the selected section. Member pages are live; send expected_revision on continuation and restart the section if the revision changes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Exclusive continuation cursor from the previous page of this section.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "field": {
+          "description": "Long text field to retrieve in the content section.",
+          "enum": [
+            "purpose",
+            "snapshot"
+          ]
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "section": {
+          "description": "Selects which bounded part of the result to retrieve.",
+          "enum": [
+            "overview",
+            "history",
+            "members",
+            "proposal",
+            "votes",
+            "criteria",
+            "content"
+          ]
+        }
+      },
+      "required": [
+        "pool_id"
+      ],
+      "type": "object"
+    },
+    "name": "pool_get"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Post to the shared history, which every member can read. Without notify, every current member except the sender is woken. notify limits the wake to the listed exact member IDs, roster names or roles; the notice and history show that audience. Leader posts always wake everyone. pool_post never reaches or wakes the leader. Use pool_notify_owner for questions or decisions only the leader can answer. Bodies over 2048 bytes are committed as ordered history parts; notifications show the first part.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Plain text message to record in pool history.",
+          "maxLength": 8192,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "notify": {
+          "description": "Members to wake: exact current member IDs, roster names or roles. Omit to wake everyone. Ignored for leader posts.",
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pool_id",
+        "expected_revision",
+        "request_key",
+        "body"
+      ],
+      "type": "object"
+    },
+    "name": "pool_post"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Send to an exact current member ID or unique exact roster name in member_id. History is visible to the sender, recipient and authorized leaders. pool_send_member never reaches or wakes the leader. Use pool_notify_owner for leader-only questions or decisions.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "description": "Plain text message to record in pool history.",
+          "maxLength": 8192,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "member_id": {
+          "description": "Membership selector. See the tool description for accepted forms.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pool_id",
+        "expected_revision",
+        "request_key",
+        "member_id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "name": "pool_send_member"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Replace a seat using a new ordinary Run start spec. Cancel the old execution through Run if needed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "member": {
+          "additionalProperties": false,
+          "description": "Assignment and Run start specification for the replacement.",
+          "properties": {
+            "assignment": {
+              "description": "Work assigned to the new seat.",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "spec": {
+              "description": "Run start specification for this member.",
+              "properties": {
+                "effort": {
+                  "description": "Optional reasoning effort for the model.",
+                  "type": "string"
+                },
+                "model": {
+                  "description": "Model selected for the new execution.",
+                  "type": "string"
+                },
+                "profile": {
+                  "description": "Run profile for the new execution.",
+                  "type": "string"
+                },
+                "provider": {
+                  "description": "Run provider for the new execution.",
+                  "type": "string"
+                },
+                "task": {
+                  "description": "Work assigned to the member.",
+                  "type": "string"
+                },
+                "workdir": {
+                  "description": "Working directory for the new execution.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "provider",
+                "model",
+                "profile",
+                "workdir"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "assignment",
+            "spec"
+          ],
+          "type": "object"
+        },
+        "member_id": {
+          "description": "Membership selector. See the tool description for accepted forms.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pool_id",
+        "request_key",
+        "expected_revision",
+        "member_id",
+        "member"
+      ],
+      "type": "object"
+    },
+    "name": "pool_replace"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Add fresh ordinary Run seats to an open chat at its current revision. Supply 1–20 ordered members within the 20-seat pool limit. Each Run profile supplies its role. Existing votes keep their electorate. Retry the same ordered intent with the same request_key. Read pool_get for admission and join status.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "members": {
+          "description": "Members in requested roster order.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "assignment": {
+                "description": "Work assigned to the new seat.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "spec": {
+                "description": "Run start specification for this member.",
+                "properties": {
+                  "effort": {
+                    "description": "Optional reasoning effort for the model.",
+                    "type": "string"
+                  },
+                  "model": {
+                    "description": "Model selected for the new execution.",
+                    "type": "string"
+                  },
+                  "profile": {
+                    "description": "Run profile for the new execution.",
+                    "type": "string"
+                  },
+                  "provider": {
+                    "description": "Run provider for the new execution.",
+                    "type": "string"
+                  },
+                  "task": {
+                    "description": "Work assigned to the member.",
+                    "type": "string"
+                  },
+                  "workdir": {
+                    "description": "Working directory for the new execution.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "provider",
+                  "model",
+                  "profile",
+                  "workdir"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "assignment",
+              "spec"
+            ],
+            "type": "object"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pool_id",
+        "expected_revision",
+        "request_key",
+        "members"
+      ],
+      "type": "object"
+    },
+    "name": "pool_add_members"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Leader explicitly closes the pool and revokes memberships. Cancels only provably unhanded delivery; never stops processes or clears global leader status.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "Exact current pool revision from pool_get.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "request_key": {
+          "description": "Stable caller-chosen key. Reuse it only to retry the identical intent.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pool_id",
+        "expected_revision",
+        "request_key"
+      ],
+      "type": "object"
+    },
+    "name": "pool_close"
+  },
+  {
+    "description": "Read an immutable agreement or a historical managed completion page.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Exclusive continuation cursor from the previous page of this section.",
+          "type": "object"
+        },
+        "completion_id": {
+          "description": "Exact agreement or completion ID. Omit to read the pool's agreement.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "pool_id": {
+          "description": "Exact pool ID from pool_list, creation or onboarding.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "section": {
+          "description": "Selects which bounded part of the result to retrieve.",
+          "enum": [
+            "header",
+            "content"
+          ]
+        }
+      },
+      "required": [
+        "pool_id"
+      ],
+      "type": "object"
+    },
+    "name": "pool_completion_get"
+  }
+]

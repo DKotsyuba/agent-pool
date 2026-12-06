@@ -3278,3 +3278,6 @@ async fn chat_stall_requires_terminal_run_status_for_every_member()
     }
     Ok(())
 }
+
+#[path = "chat_add_members_tests.rs"]
+mod add_members;

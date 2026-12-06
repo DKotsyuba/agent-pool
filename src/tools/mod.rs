@@ -133,6 +133,17 @@ pub(crate) fn chat_definitions(names: &[&str], member: bool) -> Vec<Value> {
                 tool["inputSchema"]["properties"] = json!({"pool_id":string,"request_key":string,"expected_revision":{"type":"integer","minimum":1},"member_id":string,"member":seat});
                 tool["inputSchema"]["required"] = json!(["pool_id","request_key","expected_revision","member_id","member"]);
             }
+            "pool_add_members" => {
+                tool = self::tool(
+                    name,
+                    "Add fresh ordinary Run seats to an open chat at its current revision. Supply 1–20 ordered members within the 20-seat pool limit. Each Run profile supplies its role. Existing votes keep their electorate. Retry the same ordered intent with the same request_key. Read pool_get for admission and join status.",
+                    mutation(
+                        json!({"members":{"type":"array","minItems":1,"maxItems":crate::domain::MAX_MEMBERS,"items":seat}}),
+                        &["members"],
+                    ),
+                    false,
+                );
+            }
             "pool_completion_get" => {
                 tool = json!({"name":name,"description":"Read an immutable agreement or a historical managed completion page.","inputSchema":{
                   "type":"object","additionalProperties":false,"required":["pool_id"],"properties":{
