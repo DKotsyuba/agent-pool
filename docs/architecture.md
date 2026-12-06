@@ -1232,8 +1232,10 @@ continues to route member-to-owner messages and agreement notices.
 Public producer notices request urgency for direct leader-to-member messages,
 targeted assignment changes and instructions to finish after closure,
 replacement, removal or chat completion. Free-form peer messages and
-informational notices use ordinary delivery. Pool saves the requested urgency
-with the notice, selects urgent publication only when authenticated Bridge
+informational notices use ordinary delivery. Ordinary member notices use
+Bridge `auto` delivery to reach active members at their next hook or wake idle
+members. Owner notices and notices requesting urgency use `message`.
+Pool saves the requested urgency with the notice, selects urgent publication only when authenticated Bridge
 capabilities advertise `publish_urgent`, and freezes the negotiated publication
 before its first send. Retries and status lookups use the frozen identity.
 New ordinary public Bridge publications expire `notice_ttl_secs` seconds after

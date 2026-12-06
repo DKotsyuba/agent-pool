@@ -5,6 +5,7 @@
 ## 0.5.0
 
 - Authorized chat owners can use `pool_add_members` to launch more ordinary Run seats in an open pool. New seats follow the existing onboarding flow and appear in shared history when they join. Open proposals keep their original voters.
+- New ordinary public Bridge notices to members, including chat digests, use `auto` so active recipients can receive them at their next hook and idle recipients can be woken. Add `auto` to the Pool producer's Bridge `[[grant]]` entry in `modes`. Keep `message` for owner and urgent notices and `inject` for Bridge's existing urgent-publication capability. Direct-address delivery to Claude Code and Codex requires no recipient mode setting. Run's separate producer still uses `message`.
 
 ## 0.4.5
 

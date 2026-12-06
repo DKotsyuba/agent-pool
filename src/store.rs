@@ -2138,8 +2138,11 @@ PRAGMA user_version=5;")?;
             let value: serde_json::Value = decode(&s)?;
             if notice.is_none() || !chat::is_notice(&tx, effect_id)? {
                 let mut expected = params.clone();
-                // Expiry belongs to the first freeze. All other legacy fields
-                // must still match before the caller handles a producer change.
+                // Expiry and pre-upgrade message mode belong to the first freeze.
+                // The rest of the intent must still match.
+                if notice.is_some() && value["mode"] == "message" && expected["mode"] == "auto" {
+                    expected["mode"] = value["mode"].clone();
+                }
                 if notice.is_some()
                     && !urgent
                     && let Some(expiry) = value["expires_at_ms"].as_i64().filter(|ms| *ms > 0)
@@ -7935,9 +7938,16 @@ mod tests {
             && matches!(&effect.work, Work::Deliver { text, .. } if text.contains("queued before removal"))
         ).unwrap();
         let params = crate::integrations::publication(legacy).unwrap();
+        assert_eq!(params.mode, bridge_sdk::bridge_protocol::Mode::Auto);
+        let mut old_params = params.clone();
+        old_params.mode = bridge_sdk::bridge_protocol::Mode::Message;
         let (_, frozen) = s
+            .freeze_notice_publication(&legacy.effect_id, "fixture", old_params, 121, false)
+            .unwrap();
+        let (_, replay) = s
             .freeze_notice_publication(&legacy.effect_id, "fixture", params, 121, false)
             .unwrap();
+        assert_eq!(frozen, replay);
         assert_eq!(frozen["event_id"], legacy.effect_id);
         assert!(frozen["expires_at_ms"].is_u64());
         assert_eq!(

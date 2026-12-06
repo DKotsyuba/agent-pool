@@ -352,6 +352,7 @@ fn verified_actor(
 }
 
 /// Creates publication parameters from the saved notice intent, before capability negotiation.
+/// Ordinary member notices can reach active recipients at their next hook.
 pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
     let Work::Deliver {
         address,
@@ -370,7 +371,12 @@ pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
         event_id: effect.effect_id.clone(),
         kind: "agent_pool".into(),
         payload: Payload::new(text.clone()).map_err(|_| Fault::Invalid)?,
-        mode: Mode::Message,
+        mode: if !urgent && (effect.member_id.is_some() || scope.starts_with("agent-pool:member:"))
+        {
+            Mode::Auto
+        } else {
+            Mode::Message
+        },
         policy: Policy::KeepAll,
         metadata: Metadata::new(),
         expires_at_ms: None,

@@ -13247,6 +13247,7 @@ mod tests {
                 let (producer, original) =
                     freeze_bridge_publication(&store, &config, &effect, false).await?;
                 assert_eq!(original.get("urgent"), supported.then_some(&json!(true)));
+                assert_eq!(original["mode"], "message");
                 assert!(
                     original
                         .get("expires_at_ms")

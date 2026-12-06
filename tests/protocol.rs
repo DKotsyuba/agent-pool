@@ -757,7 +757,7 @@ async fn frontend_resident_fixture_commits_and_publishes() {
             }
         );
         assert_eq!(publication.kind, "agent_pool");
-        assert_eq!(publication.mode, Mode::Message);
+        assert_eq!(publication.mode, Mode::Auto);
         assert_eq!(publication.policy, Policy::KeepAll);
         assert!(publication.payload.as_str().contains(&pool_id));
         let stored: String = db
