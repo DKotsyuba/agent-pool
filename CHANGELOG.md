@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.5.0
+
 - Authorized chat owners can use `pool_add_members` to launch more ordinary Run seats in an open pool. New seats follow the existing onboarding flow and appear in shared history when they join. Open proposals keep their original voters.
 
 ## 0.4.5
