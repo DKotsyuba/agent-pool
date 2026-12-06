@@ -16,7 +16,8 @@ fn add_request(arguments: Value) -> OwnerRequest {
 #[tokio::test]
 async fn add_members_first_execution_and_replay() -> Result<(), Box<dyn std::error::Error>> {
     let (_root, config, store) = fixture()?;
-    let original = reserve(&store, None).await?;
+    let owner = "fixture/codex/thread/leader";
+    let original = reserve(&store, Some(owner)).await?;
     let add = |args| owner_call(add_request(args), &config, &store);
     let args = |key, rev, members| add_args(&original.pool_id, key, rev, members);
     assert_eq!(
@@ -53,9 +54,16 @@ async fn add_members_first_execution_and_replay() -> Result<(), Box<dyn std::err
     assert_eq!(revision, 2);
     assert_eq!(seats.len(), 17);
     let ids = seats.iter().map(|seat| seat.id.clone()).collect::<Vec<_>>();
-    let batch_id = stored(&store, |store| {
+    let batch_id = stored(&store, move |store| {
         let batch = state::next_batch(store, "")?.ok_or(Fault::Internal)?;
         state::settle_batch(store, &batch.id, "refused")?;
+        let notices: i64 = store.test_db().query_row(
+            "SELECT count(*) FROM effects WHERE pool=?1 AND instr(data,?2)>0
+             AND instr(data,'seats_add_refused')>0",
+            rusqlite::params![batch.pool_id, owner],
+            |r| r.get(0),
+        )?;
+        assert_eq!(notices, 1);
         Ok(batch.id)
     })
     .await?;
@@ -285,6 +293,11 @@ async fn add_members_onboards_without_changing_open_vote() -> Result<(), Box<dyn
     assert_eq!(seats[0].agent_id.as_deref(), Some(agent(3).as_str()));
     assert_eq!(seats[0].name, agent_mcp_names::name(&agent(3)));
 
+    let bound_pool = pool_id.clone();
+    stored(&store, move |store| {
+        state::bind_owner(store, &bound_pool, 1002, owner)
+    })
+    .await?;
     let new_call = |index, tool, key, args| {
         let mut value = member_call(&added, index, tool, key, args);
         value["params"]["agent_id"] = json!(agent(3 + index));
@@ -305,9 +318,21 @@ async fn add_members_onboards_without_changing_open_vote() -> Result<(), Box<dyn
     ))
     .await));
     let vote = |rev| json!({"expected_revision":rev,"proposal_id":frozen.id,"roster_key":frozen.roster_key,"choice":"ready","evidence":"verified"});
-    let refused_vote = call(new_call(0, "pool_vote", "ineligible", vote(8))).await;
-    assert!(!ok(&refused_vote));
-    assert!(reply_text(&refused_vote).contains("stale"));
+    for rev in [5, 8] {
+        let refused_vote = call(new_call(0, "pool_vote", "ineligible", vote(rev))).await;
+        assert!(!ok(&refused_vote));
+        assert!(reply_text(&refused_vote).contains("ERROR not_in_electorate"));
+    }
+    let view = call(new_call(
+        0,
+        "pool_get",
+        "proposal-view",
+        json!({"section":"proposal"}),
+    ))
+    .await;
+    assert!(ok(&view), "{view}");
+    assert!(reply_text(&view).contains("outside this proposal's frozen electorate"));
+    assert!(reply_text(&view).contains("agreed result"));
     let ChatReply::Overview(after) = owner_call(overview(), &config, &store).await? else {
         return Err("overview after joins".into());
     };
@@ -334,11 +359,18 @@ async fn add_members_onboards_without_changing_open_vote() -> Result<(), Box<dyn
         };
         assert_eq!(events.iter().filter(|event| event.kind == "seat_joined").count(), 2);
         assert!(events[0].body.contains(&format!("{display_name}\" joined as \"review")));
-        state::bind_owner(store, &pid, 1002, owner)?;
         let queued: i64 = store.test_db().query_row(
-            "SELECT COUNT(*) FROM effects WHERE pool=?1 AND instr(data,'seat_joined')>0", [&pid], |row| row.get(0),
+            "SELECT COUNT(*) FROM effects WHERE pool=?1 AND instr(data,'seat_joined')>0 AND instr(data,?2)>0",
+            rusqlite::params![pid,owner], |row| row.get(0),
         )?;
         assert_eq!(queued, 2);
+        let peers: i64 = store.test_db().query_row(
+            "SELECT count(*) FROM chat_notice_targets n JOIN events e ON e.id=n.event
+             JOIN effects f ON f.id=n.effect WHERE e.pool=?1
+             AND json_extract(e.data,'$.kind')='seat_joined' AND instr(f.data,'assignment')>0",
+            [&pid], |row| row.get(0),
+        )?;
+        assert_eq!(peers, 7);
         Ok(id.to_string())
     }).await?;
     let old_history = call(member_call(
@@ -433,5 +465,216 @@ async fn add_members_onboards_without_changing_open_vote() -> Result<(), Box<dyn
     assert_eq!(state, "admitted");
     assert_eq!(seats[0].agent_id, Some(agent(5)));
     assert!(!seats[0].joined);
+    Ok(())
+}
+
+/// Deadline retirement frees the batch and proposal fences, including through a v24 reopen.
+#[tokio::test]
+async fn add_members_expires_admission_and_unjoined_seats() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_root, mut config, store) = fixture()?;
+    let owner = "fixture/codex/thread/leader";
+    let original = reserve(&store, Some(owner)).await?;
+    install(&store, &original).await?;
+    config.run_socket = None;
+    for index in 0..3 {
+        let reply = private_call(
+            member_call(
+                &original,
+                index,
+                "pool_join",
+                "join",
+                json!({"expected_revision":index+1}),
+            ),
+            &config,
+            &store,
+            renderer()?,
+        )
+        .await;
+        assert!(ok(&reply), "{reply}");
+    }
+    let pool_id = original.pool_id.clone();
+    let pending = add_args(&pool_id, "stuck", 4, json!([spec("review")]));
+    owner_call(add_request(pending.clone()), &config, &store).await?;
+    let pid = pool_id.clone();
+    stored(&store, move |store| {
+        let ChatReply::Overview(view) =
+            state::owner_call(store, "pool_get", json!({"pool_id":pid}))?
+        else {
+            return Err(Fault::Internal);
+        };
+        assert_eq!(
+            view.latest_admission.as_deref(),
+            Some("pending add-members admission")
+        );
+        let batch = state::next_batch(store, "")?.ok_or(Fault::Internal)?;
+        state::fence(store, &batch.id, RUN_STORE)?;
+        store
+            .test_db()
+            .execute_batch("DROP TABLE chat_add_deadlines; PRAGMA user_version=24;")?;
+        Ok(())
+    })
+    .await?;
+    drop(store);
+    let store = Arc::new(Mutex::new(Store::open(&config.database_path)?));
+    stored(&store, |store| {
+        let batch = state::next_batch(store, "")?.ok_or(Fault::Internal)?;
+        assert!(batch.admission_deadline_ms.ok_or(Fault::Internal)? > state::receipt_clock()?);
+        assert_eq!(
+            store
+                .test_db()
+                .execute("UPDATE chat_add_deadlines SET expires_ms=0", [])?,
+            1
+        );
+        Ok(())
+    })
+    .await?;
+    reconcile(&config, &store, &mut String::new()).await?;
+    let ChatReply::Launch {
+        revision,
+        state,
+        seats,
+        ..
+    } = owner_call(add_request(pending), &config, &store).await?
+    else {
+        return Err("expired launch".into());
+    };
+    assert_eq!(revision, 6);
+    assert_eq!(state, "admission_expired");
+    assert!(!seats[0].current);
+    let admitted = add_args(
+        &pool_id,
+        "some-join",
+        6,
+        json!([spec("review"), spec("implement")]),
+    );
+    owner_call(add_request(admitted), &config, &store).await?;
+    let batch = stored(&store, |store| {
+        state::next_batch(store, "")?.ok_or(Fault::Internal)
+    })
+    .await?;
+    install(&store, &batch).await?;
+    let join = |index, key, revision| {
+        member_call(
+            &batch,
+            index,
+            "pool_join",
+            key,
+            json!({"expected_revision":revision}),
+        )
+    };
+    assert!(ok(&private_call(
+        join(1, "join-second", 7),
+        &config,
+        &store,
+        renderer()?
+    )
+    .await));
+    stored(&store, |store| {
+        assert_eq!(
+            store
+                .test_db()
+                .execute("UPDATE chat_add_deadlines SET expires_ms=0", [])?,
+            1
+        );
+        Ok(())
+    })
+    .await?;
+    let too_late = private_call(join(0, "late", 8), &config, &store, renderer()?).await;
+    assert!(reply_text(&too_late).contains("ERROR join_deadline_elapsed"));
+    reconcile(&config, &store, &mut String::new()).await?;
+    let pid = pool_id.clone();
+    let retired_id = batch.jobs[0].member_id.clone();
+    stored(&store, move |store| {
+        let db = store.test_db();
+        let owners: i64 = db.query_row(
+            "SELECT count(*) FROM effects WHERE pool=?1 AND instr(data,?2)>0
+             AND (instr(data,'seats_join_expired')>0 OR instr(data,'seats_add_expired')>0)",
+            rusqlite::params![pid, owner],
+            |r| r.get(0),
+        )?;
+        assert_eq!(owners, 2);
+        let final_notices: i64 = db.query_row(
+            "SELECT count(*) FROM chat_notice_targets WHERE member=?1 AND close_notice=1",
+            [&retired_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(final_notices, 1);
+        Ok(())
+    })
+    .await?;
+    let proposal = private_call(
+        member_call(
+            &original,
+            0,
+            "pool_propose",
+            "unblocked",
+            json!({"expected_revision":9,"result":"ready","criteria":"verified"}),
+        ),
+        &config,
+        &store,
+        renderer()?,
+    )
+    .await;
+    assert!(ok(&proposal), "{proposal}");
+
+    let after_gap = add_args(&pool_id, "append-after-gap", 10, json!([spec("review")]));
+    let ChatReply::Launch { seats, .. } =
+        owner_call(add_request(after_gap), &config, &store).await?
+    else {
+        return Err("append after gap".into());
+    };
+    let ChatReply::Overview(view) = owner_call(
+        OwnerRequest {
+            tool: "pool_get".into(),
+            arguments: json!({"pool_id":pool_id}),
+        },
+        &config,
+        &store,
+    )
+    .await?
+    else {
+        return Err("overview after gap".into());
+    };
+    assert_eq!(view.seat_count, 5);
+    assert_eq!(view.roster[3].seat_id, batch.jobs[1].member_id);
+    assert_eq!(view.roster[4].seat_id, seats[0].id);
+    Ok(())
+}
+
+/// Late owner binding replays all membership events alongside the bounded ordinary backlog.
+#[tokio::test]
+async fn add_members_owner_backlog_keeps_all_membership_notices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let original = reserve(&store, None).await?;
+    install(&store, &original).await?;
+    let owner = "fixture/codex/thread/leader";
+    let pid = original.pool_id.clone();
+    let request = add_args(&pid, "bad-run-model", 1, json!([spec("review")]));
+    owner_call(add_request(request), &config, &store).await?;
+    stored(&store, move |store| {
+        let batch = state::next_batch(store, "")?.ok_or(Fault::Internal)?;
+        state::settle_batch(store, &batch.id, "refused")?;
+        for kind in ["seat_joined", "owner_message"] {
+            for _ in 0..22 {
+                store.test_db().execute(
+                    "INSERT INTO events(pool,data) SELECT pool,json_set(data,'$.kind',?2) FROM events
+                     WHERE pool=?1 AND json_extract(data,'$.kind')='seats_add_refused' LIMIT 1",
+                    rusqlite::params![pid,kind],
+                )?;
+            }
+        }
+        state::bind_owner(store, &pid, 1002, owner)?;
+        state::bind_owner(store, &pid, 1002, owner)?;
+        for (kind, expected) in [("seat_joined",22),("seats_add_refused",1),("owner_message",20)] {
+            let count: i64 = store.test_db().query_row(
+                "SELECT count(*) FROM effects WHERE pool=?1 AND instr(data,?2)>0 AND instr(data,?3)>0",
+                rusqlite::params![pid,kind,owner], |r| r.get(0),
+            )?;
+            assert_eq!(count, expected, "{kind}");
+        }
+        Ok(())
+    }).await?;
     Ok(())
 }

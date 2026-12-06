@@ -57,6 +57,9 @@ Seat {{ s.name|one_line(80) }} ({{ s.profile|one_line(80) }}) · {{ s.id }} curr
 {% if state == "pending" %}
 The resident reconciles Run admission. Read pool_get for current seat admission.
 {% endif %}
+{% if state == "admission_expired" %}
+The admission deadline elapsed. Read pool_get section=history for the Run outcome and seat retirement.
+{% endif %}
 {% if old_agent_id %}
 Prior Run ID {{ old_agent_id }}. Use Run if cancellation is needed.
 {% endif %}

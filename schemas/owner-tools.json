@@ -427,7 +427,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Add fresh ordinary Run seats to an open chat at its current revision. Supply 1–20 ordered members within the 20-seat pool limit. Each Run profile supplies its role. Existing votes keep their electorate. Retry the same ordered intent with the same request_key. Read pool_get for admission and join status.",
+    "description": "Add fresh ordinary Run seats to an open chat at its current revision. Supply 1–20 ordered members within the 20-seat pool limit. Each Run profile supplies its role. Admission and onboarding each have a ten-minute deadline. Existing votes keep their electorate. Retry the same ordered intent with the same request_key. Read pool_get for admission and join status.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

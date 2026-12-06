@@ -1586,6 +1586,9 @@ PRAGMA user_version=5;")?;
         if version < 24 {
             chat::migrate_stalls(&db)?;
         }
+        if version < 25 {
+            chat::migrate_add_deadlines(&db)?;
+        }
         if version < crate::completion::SCHEMA_VERSION {
             db.execute_batch("COMMIT;")?;
         }
@@ -3330,6 +3333,17 @@ fn execute_authorized(
     if !p.closed && matches!(command, Command::ReleaseHistory(_)) {
         return Err(Fault::Conflict);
     }
+    if chat_actor.is_some()
+        && let Command::Vote(vote) = command
+        && let Some(proposal) = &p.proposal
+        && proposal.state == ProposalState::Open
+        && proposal.proposal_id == vote.proposal_id
+        && proposal.roster_key == vote.roster_key
+        && let Some(voter) = &caller
+        && !proposal.voters.contains(&voter.member.member_id)
+    {
+        return Err(Fault::NotInElectorate);
+    }
     if p.revision != c.expected_revision {
         return Err(Fault::Stale);
     }
@@ -3674,15 +3688,20 @@ fn execute_authorized(
             if chat_actor.is_none() {
                 b.actor = Some(actor.key.clone());
             }
+            let added = chat_actor.is_some() && chat::is_added_seat(db, pid, &b.member.member_id)?;
+            if added {
+                chat::check_add_join_deadline(db, pid, &b.member.member_id)?;
+            }
             b.member.state = MemberState::Active;
             save_binding(db, b, true)?;
-            if chat_actor.is_some() && chat::is_added_seat(db, pid, &b.member.member_id)? {
+            if added {
                 (
                     "seat_joined",
                     format!(
-                        "{} joined as {} (seat {}).",
+                        "{} joined as {}: {} (seat {}).",
                         brief(&b.member.name, 80),
                         brief(&b.member.role, 160),
+                        brief(&b.member.task, 180),
                         b.member.member_id,
                     ),
                     true,
@@ -6228,7 +6247,7 @@ fn urgent_member_notice(event: &Event, member: &str) -> bool {
     let targeted = event.recipient.as_deref() == Some(member);
     match event.kind.as_str() {
         // The replacement caller passes only the retired seat to the notice queue.
-        "pool_closed" | "pool_completed" | "seat_replaced" => true,
+        "pool_closed" | "pool_completed" | "seat_replaced" | "seats_join_expired" => true,
         "assignment_changed" => targeted,
         "direct_message" => targeted && matches!(event.author, Author::Leader),
         _ => false,

@@ -1327,10 +1327,13 @@ fresh Run seats to an open, incomplete chat. It shares the 20-seat bound,
 single pending batch, Run store fence and onboarding flow of chat start and
 replacement. The batch kind uses value 2 in the existing integer
 `chat_batches.is_start` column. Existing start and replacement rows keep their
-original meaning. New seats appear at reservation, and each actual join is
-shared in history and sent to the initiating leader through the durable outbox.
-Late owner binding includes these events in the existing bounded backlog.
-A definitive Run refusal retires the added seats in an open, incomplete chat.
+original meaning. New seats appear at reservation. Each actual join is shared
+in history and queued for joined peers and the pool's bound owner address.
+Late owner binding replays all membership notices alongside the bounded
+ordinary backlog. Schema v25 stores ten-minute deadlines for admission and
+then for join, and gives in-progress v24 additions a fresh deadline at upgrade.
+In an open, incomplete chat the resident retires refused or expired additions
+and retires admitted seats that miss the join deadline.
 If the frozen voters finish their agreement during admission, receipt-only
 recovery continues and a late confirmed seat receives the completion notice.
 See [Add members to an existing chat pool](add-members.md).

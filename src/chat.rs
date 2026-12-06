@@ -319,6 +319,11 @@ pub(crate) struct LaunchSeat {
 pub(crate) enum ChatReply {
     #[serde(skip)]
     Existing(Reply),
+    Proposal {
+        #[serde(flatten)]
+        page: Box<crate::domain::View>,
+        not_in_electorate: bool,
+    },
     Overview(Overview),
     Members {
         pool_id: String,
@@ -454,13 +459,23 @@ fn present(result: Result<ChatReply, Fault>, templates: &Templates) -> CallToolR
     match result {
         Ok(ChatReply::Existing(reply)) => crate::tools::present(Ok(reply), templates),
         Ok(reply) => {
-            let is_error = matches!(&reply, ChatReply::Launch { state, .. } if matches!(state.as_str(), "refused" | "cancelled" | "not_launched"));
-            let text = templates.render("chat", &reply).unwrap_or_else(|_| match &reply {
+            let is_error = matches!(&reply, ChatReply::Launch { state, .. } if matches!(state.as_str(), "refused" | "cancelled" | "not_launched" | "admission_expired"));
+            let template = if matches!(reply, ChatReply::Proposal { .. }) {
+                "pool_view"
+            } else {
+                "chat"
+            };
+            let text = templates.render(template, &reply).unwrap_or_else(|_| match &reply {
                 ChatReply::Launch { pool_id, revision, state, request_key, old_agent_id, owner_binding_hint, seats } => {
                     let ids = seats.iter().map(|seat| seat.id.as_str()).collect::<Vec<_>>().join(", ");
                     format!("Pool {pool_id} revision={revision} admission={state}. Request key {request_key}. Seat IDs: {ids}. Read pool_get for current admission. Prior Run ID: {old_agent_id:?}{}", owner_binding_hint.map_or_else(String::new, |hint| format!("\n{hint}")))
                 }
                 ChatReply::OwnerBound => "Leader binding saved.".into(),
+                ChatReply::Proposal { page, not_in_electorate } => format!(
+                    "READ COMPLETED pool {} revision={}. Presentation degraded.{}",
+                    page.pool.pool_id, page.pool.revision,
+                    if *not_in_electorate { " Your seat is outside this proposal's frozen electorate." } else { "" },
+                ),
                 _ => "READ COMPLETED; presentation degraded. Repeat the read with the same cursor.".into(),
             });
             text_reply(text, is_error)
@@ -651,6 +666,7 @@ pub(crate) async fn reconcile(
     store: &SharedStore,
     cursor: &mut String,
 ) -> Result<(), Fault> {
+    stored(store, state::expire_add_batch).await?;
     if config.run_socket.is_none() {
         return Ok(());
     }
@@ -661,6 +677,11 @@ pub(crate) async fn reconcile(
         return Ok(());
     };
     cursor.clone_from(&batch.id);
+    if let Some(deadline) = batch.admission_deadline_ms
+        && deadline <= state::receipt_clock()?
+    {
+        return Ok(());
+    }
     let run_store = if let Some(identity) = &batch.run_store {
         identity.clone()
     } else {
@@ -673,6 +694,11 @@ pub(crate) async fn reconcile(
     let (id, identity) = (batch.id.clone(), run_store.clone());
     batch = stored(store, move |store| state::fence(store, &id, &identity)).await?;
     if batch.state != "pending" {
+        return Ok(());
+    }
+    if let Some(deadline) = batch.admission_deadline_ms
+        && deadline <= state::receipt_clock()?
+    {
         return Ok(());
     }
     let fence = batch.run_store.as_deref();
