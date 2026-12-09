@@ -6,7 +6,7 @@
     reason = "Explicit fixture failures"
 )]
 
-use family_delivery::{Manifest, digest, package};
+use agent_mcp_delivery::{Manifest, digest, package};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -71,6 +71,7 @@ impl Fixture {
                     run_id: None,
                     run_attempt: None,
                 },
+                0,
             )
             .unwrap();
             fs::copy(bundle.join(&binary), assets.join(&binary)).unwrap();

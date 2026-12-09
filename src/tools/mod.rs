@@ -3,7 +3,7 @@ use crate::{
     domain::{Fault, Reply},
     response::Templates,
 };
-use mcp_presentation::Renderer;
+use agent_mcp_presentation::Renderer;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::{Value, json};

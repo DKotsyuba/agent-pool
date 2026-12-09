@@ -3,8 +3,8 @@
 mod release;
 mod upgrade;
 
+use agent_mcp_delivery::{Manifest, Result};
 use clap::{Parser, Subcommand};
-use family_delivery::{Manifest, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -95,6 +95,8 @@ pub(crate) struct Project {
     pub target_dir: PathBuf,
     /// Whether workspace features or incomplete metadata require both feature gates.
     has_features: bool,
+    /// Whether a workspace member has a library target, the only kind cargo doctests.
+    has_doctests: bool,
     /// Parsed root Cargo manifest used for structural checks.
     pub manifest: toml::Value,
     /// Parsed product profiles, identity and qualification declarations.
@@ -504,6 +506,34 @@ fn workspace_has_features(metadata: &Value) -> bool {
     })
 }
 
+/// True unless complete metadata proves that no workspace member has a library
+/// target, the only kind cargo doctests.
+fn workspace_has_doctests(metadata: &Value) -> bool {
+    let Some(members) = metadata["workspace_members"]
+        .as_array()
+        .filter(|members| !members.is_empty())
+    else {
+        return true;
+    };
+    let Some(packages) = metadata["packages"].as_array() else {
+        return true;
+    };
+    members.iter().any(|member| {
+        member.as_str().is_none()
+            || !packages
+                .iter()
+                .find(|package| package["id"] == *member)
+                .and_then(|package| package["targets"].as_array())
+                .is_some_and(|targets| {
+                    targets.iter().all(|target| {
+                        target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| !kinds.contains(&json!("lib")))
+                    })
+                })
+    })
+}
+
 impl Project {
     /// Read product manifests and locked Cargo metadata without changing the lockfile.
     /// Reuse that metadata for output paths and feature gates; propagate I/O, parsing,
@@ -535,12 +565,14 @@ impl Project {
                 .ok_or("target_directory missing")?,
         );
         let has_features = workspace_has_features(&metadata);
+        let has_doctests = workspace_has_doctests(&metadata);
         Ok(Self {
             root,
             name,
             version,
             target_dir,
             has_features,
+            has_doctests,
             manifest,
             family,
         })
@@ -711,6 +743,11 @@ impl Project {
                 "--no-fail-fast",
             ],
         ] {
+            // cargo exits with an error for `--doc` when no workspace member has a
+            // library; binary doc comments are still checked by rustdoc below.
+            if args.contains(&"--doc") && !self.has_doctests {
+                continue;
+            }
             if self.has_features || args.contains(&"--all-features") {
                 scratch.cargo(&self.root, &args)?;
             }
@@ -852,7 +889,7 @@ impl Project {
     /// Resolves the one state schema expected by packaging and release verification.
     pub(crate) fn state_schema(&self) -> Result<u32> {
         match self.family["profiles"]["state"].as_str() {
-            Some("local") => Ok(family_delivery::CURRENT_STATE_SCHEMA),
+            Some("local") => current_state_schema(&self.root),
             Some("none") => Ok(0),
             other => Err(format!("unsupported state profile for packaging: {other:?}").into()),
         }
@@ -897,11 +934,27 @@ impl Project {
                 .ok()
                 .and_then(|s| s.parse().ok()),
         };
-        family_delivery::package(&self.binary(true), &output, manifest)?;
+        agent_mcp_delivery::package(&self.binary(true), &output, manifest, state_schema)?;
         println!("{}", output.display());
         Ok(output)
     }
 }
+/// The product's state schema ceiling, read from its single declaration in
+/// `src/completion.rs`: the store schema that delivery must not exceed.
+pub(crate) fn current_state_schema(root: &Path) -> Result<u32> {
+    let prefix = "pub(crate) const SCHEMA_VERSION: i64 = ";
+    let source = fs::read_to_string(root.join("src/completion.rs"))?;
+    let version = source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(prefix))
+        .find_map(|rest| rest.strip_suffix(';'))
+        .ok_or("SCHEMA_VERSION declaration missing in src/completion.rs")?
+        .trim()
+        .parse::<i64>()
+        .map_err(|e| format!("SCHEMA_VERSION is not an i64: {e}"))?;
+    u32::try_from(version).map_err(|_| "SCHEMA_VERSION is negative".into())
+}
+
 pub(crate) fn files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
         if !dir.exists() {
@@ -954,12 +1007,20 @@ fn main_result() -> Result<()> {
             "presentation" => run(
                 &project.root,
                 "cargo",
-                &["test", "--frozen", "-p", "mcp-presentation"],
+                &["test", "--frozen", "-p", "agent-mcp-presentation"],
             ),
             "delivery" => run(
                 &project.root,
                 "cargo",
-                &["test", "--frozen", "-p", "family-delivery"],
+                &[
+                    "test",
+                    "--frozen",
+                    "-p",
+                    &project.name,
+                    "--test",
+                    "it",
+                    "delivery::",
+                ],
             ),
             "protocol" => run(
                 &project.root,
@@ -983,7 +1044,10 @@ fn main_result() -> Result<()> {
         } => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&family_delivery::verify(&directory)?)?
+                serde_json::to_string_pretty(&agent_mcp_delivery::verify(
+                    &directory,
+                    current_state_schema(&project.root)?,
+                )?)?
             );
             Ok(())
         }
@@ -1037,6 +1101,35 @@ mod tests {
         metadata["workspace_members"] = json!([]);
         assert!(workspace_has_features(&metadata));
         assert!(workspace_has_features(&json!({})));
+    }
+
+    /// Doctests are skipped only when every workspace member is provably binary-only.
+    #[test]
+    fn workspace_doctest_gate_is_conservative() {
+        let bin_only = json!([
+            {"id": "application", "targets": [{"kind": ["bin"]}]},
+            {"id": "xtask", "targets": [{"kind": ["bin"]}]}
+        ]);
+        assert!(!workspace_has_doctests(
+            &json!({"workspace_members": ["application", "xtask"], "packages": bin_only})
+        ));
+        assert!(workspace_has_doctests(
+            &json!({"workspace_members": ["application", "xtask"], "packages": [
+                {"id": "application", "targets": [{"kind": ["bin"]}]},
+                {"id": "xtask", "targets": [{"kind": ["proc-macro", "lib"]}]}
+            ]})
+        ));
+        for metadata in [
+            json!({"workspace_members": ["missing"], "packages": bin_only}),
+            json!({"workspace_members": [], "packages": bin_only}),
+            json!({"workspace_members": ["application"], "packages": []}),
+            json!({"workspace_members": ["application"], "packages": [
+                {"id": "application"}
+            ]}),
+            json!({}),
+        ] {
+            assert!(workspace_has_doctests(&metadata));
+        }
     }
 
     #[test]

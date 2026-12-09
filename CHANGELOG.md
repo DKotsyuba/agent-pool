@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changed
+
+- MCP text presentation now comes from the shared library `agent-mcp-presentation`
+  (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private
+  copy `crates/mcp-presentation`; rendered output is unchanged.
+- Delivery (package, verify, install, rollback) now comes from the shared library
+  `agent-mcp-delivery` (same source, pinned by commit) instead of the private copy
+  `crates/family-delivery`. Install paths, the launcher and the CLI are unchanged.
+  Delivery checks are consumer-owned in `tests/delivery.rs`. The shared library
+  refuses some layout drift that the private copy tolerated or repaired; see
+  README "Existing installation: preflight and recovery".
+
 ## 0.5.0
 
 - Authorized chat owners can use `pool_add_members` to launch more ordinary Run seats in an open pool. New seats follow the existing onboarding flow and appear in shared history when they join. Open proposals keep their original voters.

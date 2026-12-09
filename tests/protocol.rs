@@ -46,10 +46,10 @@ fn self_install_rejects_foreign_bundle_identity() {
         (2, "agent-other", local_target),
     ] {
         let bundle = root.path().join(format!("bundle-{index}"));
-        family_delivery::package(
+        agent_mcp_delivery::package(
             &source,
             &bundle,
-            family_delivery::Manifest {
+            agent_mcp_delivery::Manifest {
                 schema_version: 1,
                 profile: "single-binary-v1".into(),
                 product: product.into(),
@@ -63,6 +63,7 @@ fn self_install_rejects_foreign_bundle_identity() {
                 run_id: None,
                 run_attempt: None,
             },
+            super::delivery::current_state_schema(),
         )
         .unwrap();
         let home = root.path().join(format!("home-{index}"));
@@ -81,10 +82,10 @@ fn self_install_rejects_foreign_bundle_identity() {
         assert!(std::fs::read_dir(&bin_dir).unwrap().next().is_none());
     }
     let bundle = root.path().join("bundle-valid");
-    family_delivery::package(
+    agent_mcp_delivery::package(
         &source,
         &bundle,
-        family_delivery::Manifest {
+        agent_mcp_delivery::Manifest {
             schema_version: 1,
             profile: "single-binary-v1".into(),
             product: "agent-pool".into(),
@@ -98,6 +99,7 @@ fn self_install_rejects_foreign_bundle_identity() {
             run_id: None,
             run_attempt: None,
         },
+        super::delivery::current_state_schema(),
     )
     .unwrap();
     let home = root.path().join("home-valid");
@@ -151,7 +153,7 @@ async fn previous_binary_refuses_newer_state() {
         .execute_batch(&format!(
             "PRAGMA journal_mode=DELETE; CREATE TABLE retained(value TEXT); \
              INSERT INTO retained VALUES('fixture'); PRAGMA user_version={};",
-            family_delivery::CURRENT_STATE_SCHEMA
+            i64::from(super::delivery::current_state_schema())
         ))
         .unwrap();
     drop(connection);
