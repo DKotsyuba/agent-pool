@@ -29,6 +29,10 @@ agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "
 agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
 # Shared single-binary packaging, verification, install and rollback; pinned by commit. Tag delivery-v0.1.0.
 agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
+# Pinned by commit; tag xtask-v0.1.0.
+agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
+# Pinned by commit; tag fs-v0.1.0.
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "6812de73119afb8640e6bd9d215d0352aaa1331d" }
 fs2 = "0.4"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "=1.9.0"
@@ -50,6 +54,7 @@ chrono.workspace = true
 clap.workspace = true
 agent-mcp-presentation.workspace = true
 agent-mcp-delivery.workspace = true
+agent-mcp-fs.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

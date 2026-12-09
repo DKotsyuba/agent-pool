@@ -460,17 +460,21 @@ impl Config {
 /// Reads at most `maximum` bytes plus a sentinel; oversized files fail before unbounded allocation.
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, Fault> {
     let file = fs::File::open(path).map_err(|_| Fault::Unavailable)?;
-    let mut bytes = Vec::new();
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Fault::Unavailable)?;
-    if bytes.len() as u64 > maximum {
-        return Err(Fault::Invalid);
-    }
-    Ok(bytes)
+    // The shared read reports only its generic oversize kind; keep `Invalid` for an
+    // oversize file distinct from `Unavailable` for an I/O failure.
+    agent_mcp_fs::read_bounded(file, maximum).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            Fault::Invalid
+        } else {
+            Fault::Unavailable
+        }
+    })
 }
 
 /// Requires an existing nonsymlink owner-only parent directory; never silently chmods user files.
+/// Kept local rather than the shared `agent-mcp-fs` directory policy: that policy compares
+/// the effective UID (Pool checks the configured `uid`), refuses the special mode bits this
+/// check ignores and rejects a symlink in any ancestor of a trusted path.
 pub fn private_parent(path: &Path, uid: u32) -> Result<(), Fault> {
     let parent = path.parent().ok_or(Fault::Invalid)?;
     let metadata = fs::symlink_metadata(parent).map_err(|_| Fault::Unavailable)?;
@@ -695,6 +699,22 @@ pub(crate) fn shared_run_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared bounded read keeps the fault mapping: oversize is `Invalid`, a missing
+    /// or unreadable file is `Unavailable`, and a file exactly at the limit is read.
+    #[test]
+    fn bounded_read_keeps_invalid_and_unavailable_distinct() -> std::io::Result<()> {
+        let directory =
+            tempfile::tempdir_in(std::env::var_os("TMPDIR").ok_or(std::io::ErrorKind::NotFound)?)?;
+        let path = directory.path().join("fact");
+        assert_eq!(read_bounded(&path, 16), Err(Fault::Unavailable), "missing");
+        fs::write(&path, [0_u8; 16])?;
+        assert_eq!(read_bounded(&path, 16), Ok(vec![0_u8; 16]));
+        fs::write(&path, [0_u8; 17])?;
+        assert_eq!(read_bounded(&path, 16), Err(Fault::Invalid), "oversize");
+        assert_eq!(read_bounded(directory.path(), 16), Err(Fault::Unavailable));
+        Ok(())
+    }
 
     /// Route keys must use the same canonical decimal spelling as the authenticated UID.
     #[cfg(target_os = "linux")]

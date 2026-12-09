@@ -1,21 +1,24 @@
 //! Rust-only product automation; no implicit remote writes or runtime interpreter.
+//! Workspace discovery, helper commands, managed-tree checks, test scratch and release
+//! text helpers come from the shared `agent-mcp-xtask` crate.
 #![allow(clippy::print_stdout, reason = "Developer CLI, not MCP")]
 mod release;
 mod upgrade;
 
-use agent_mcp_delivery::{Manifest, Result};
+use agent_mcp_delivery::Manifest;
+use agent_mcp_xtask::{
+    Project as SharedProject, Result, TestScratch, capture, check_destination, files, helper,
+    integration_tests_included, run, text, tool_name_valid,
+};
+#[cfg(test)]
+use agent_mcp_xtask::{workspace_has_doctests, workspace_has_features};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
 };
-use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Cli {
@@ -83,283 +86,14 @@ enum PackageCommand {
     Verify { directory: PathBuf },
 }
 
-/// Workspace identity and gate inputs loaded once for a developer command.
-pub(crate) struct Project {
-    /// Product root containing the Cargo and family manifests.
-    pub root: PathBuf,
-    /// Root application package and executable name.
-    pub name: String,
-    /// Shared application version declared by the workspace.
-    pub version: String,
-    /// Cargo's effective build output directory, including environment overrides.
-    pub target_dir: PathBuf,
-    /// Whether workspace features or incomplete metadata require both feature gates.
-    has_features: bool,
-    /// Whether a workspace member has a library target, the only kind cargo doctests.
-    has_doctests: bool,
-    /// Parsed root Cargo manifest used for structural checks.
-    pub manifest: toml::Value,
-    /// Parsed product profiles, identity and qualification declarations.
-    pub family: toml::Value,
-}
+/// Product-specific gates and packaging around the shared workspace discovery.
+/// Identity, target directory and gate inputs are the shared `Project` fields.
+pub(crate) struct Project(SharedProject);
 
-fn helper(root: &Path, program: &str) -> Command {
-    let mut command = Command::new(program);
-    command.current_dir(root);
-    // Only gh needs these transport credentials. This does not sandbox credential files.
-    if program != "gh" {
-        for name in [
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_ENTERPRISE_TOKEN",
-            "GITHUB_ENTERPRISE_TOKEN",
-            "ACTIONS_RUNTIME_TOKEN",
-            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-            "GITHUB_OUTPUT",
-            "GITHUB_ENV",
-            "GITHUB_PATH",
-            "GITHUB_STATE",
-            "GITHUB_STEP_SUMMARY",
-        ] {
-            command.env_remove(name);
-        }
-    }
-    command
-}
-
-/// Capture bounded output and stop a hung direct helper; no descendant-tree guarantee.
-pub(crate) fn capture(root: &Path, program: &str, args: &[&str], seconds: u64) -> Result<Vec<u8>> {
-    let mut child = helper(root, program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdout = child.stdout.take().ok_or("helper stdout unavailable")?;
-    let too_large = Arc::new(AtomicBool::new(false));
-    let flag = too_large.clone();
-    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        stdout
-            .by_ref()
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            flag.store(true, Ordering::Relaxed);
-        }
-        Ok(bytes)
-    });
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let status = loop {
-        if Instant::now() >= deadline || too_large.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("helper deadline or output budget exceeded".into());
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    if !status.success() {
-        return Err(format!("{program} failed; rerun it locally to inspect diagnostics").into());
-    }
-    while !reader.is_finished() {
-        if Instant::now() >= deadline {
-            return Err("helper output did not close".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let result = reader.join().map_err(|_| "helper output thread failed")??;
-    if too_large.load(Ordering::Relaxed) {
-        return Err("helper output too large".into());
-    }
-    Ok(result)
-}
-pub(crate) fn text(root: &Path, program: &str, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(capture(root, program, args, 60)?)?
-        .trim()
-        .to_owned())
-}
-/// Private directory for test temporaries on tmpfs (`/dev/shm`), so
-/// filesystem-heavy tests avoid slow disk sync. Tests keep the inherited `TMPDIR`
-/// when tmpfs is absent, cannot execute files, has less than 1 GiB free, or
-/// `XTASK_TEST_TMPFS=0` is set. The directory is removed on drop; directories
-/// left by exited runs of the same PID namespace are removed on the next start.
-struct TestScratch(Option<PathBuf>);
-
-impl TestScratch {
-    /// Creates a fresh `0700` directory, or none when tmpfs is unsuitable.
-    fn create() -> Self {
-        if std::env::var_os("XTASK_TEST_TMPFS").is_some_and(|value| value == "0") {
-            return Self(None);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let base = Path::new("/dev/shm");
-            if base.is_dir() {
-                let namespace = pid_namespace();
-                remove_stale_scratch(base, &namespace);
-                let dir = base.join(format!(
-                    "xtask-{}-{namespace}-{}",
-                    std::process::id(),
-                    random_suffix()
-                ));
-                if fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() {
-                    if scratch_usable(&dir) {
-                        return Self(Some(dir));
-                    }
-                    drop(fs::remove_dir_all(&dir));
-                }
-            }
-        }
-        Self(None)
-    }
-
-    /// Runs `cargo <args>` with `TMPDIR`, `TMP` and `TEMP` set to the directory.
-    fn cargo(&self, root: &Path, args: &[&str]) -> Result<()> {
-        eprintln!("xtask: cargo {}", args.join(" "));
-        let mut command = helper(root, "cargo");
-        command.args(args);
-        if let Some(dir) = &self.0 {
-            for name in ["TMPDIR", "TMP", "TEMP"] {
-                command.env(name, dir);
-            }
-        }
-        if !command.status()?.success() {
-            return Err("cargo failed".into());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for TestScratch {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.0 {
-            owner_writable(dir);
-            // Best effort: a leftover is removed by the next run's stale cleanup.
-            drop(fs::remove_dir_all(dir));
-        }
-    }
-}
-
-/// True when a script in `dir` can execute and at least 1 GiB is free there.
-#[cfg(unix)]
-fn scratch_usable(dir: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let probe = dir.join("probe");
-    let executes = fs::write(&probe, "#!/bin/sh\nexit 0\n").is_ok()
-        && fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).is_ok()
-        && Command::new(&probe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-    drop(fs::remove_file(&probe));
-    // POSIX `df -Pk`: the second line's fourth column is the free space in KiB.
-    let free_kib = Command::new("df")
-        .arg("-Pk")
-        .arg(dir)
-        .output()
-        .ok()
-        .and_then(|output| {
-            String::from_utf8(output.stdout)
-                .ok()?
-                .lines()
-                .nth(1)?
-                .split_whitespace()
-                .nth(3)?
-                .parse::<u64>()
-                .ok()
-        });
-    executes && free_kib.is_some_and(|kib| kib >= 1024 * 1024)
-}
-
-/// The inode of this process's PID namespace (`/proc/self/ns/pid`), or `0`
-/// when unavailable, so stale cleanup never judges another namespace's PIDs.
-#[cfg(unix)]
-fn pid_namespace() -> String {
-    fs::read_link("/proc/self/ns/pid")
-        .ok()
-        .and_then(|link| {
-            link.to_str()?
-                .strip_prefix("pid:[")?
-                .strip_suffix(']')
-                .map(str::to_owned)
-        })
-        .filter(|inode| !inode.is_empty() && inode.bytes().all(|byte| byte.is_ascii_digit()))
-        .unwrap_or_else(|| "0".to_owned())
-}
-
-/// Sixteen hex digits from `/dev/urandom`, falling back to the clock.
-#[cfg(unix)]
-fn random_suffix() -> String {
-    use std::io::Read as _;
-    let mut bytes = [0_u8; 8];
-    let random = fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
-    if random.is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        bytes = (nanos as u64).to_le_bytes();
-    }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Removes this user's scratch directories from the same PID namespace whose
-/// creating process has exited.
-#[cfg(unix)]
-fn remove_stale_scratch(base: &Path, namespace: &str) {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(me) = fs::metadata("/proc/self") else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let mut parts = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("xtask-"))
-            .unwrap_or_default()
-            .split('-');
-        let (Some(pid), Some(owner_namespace)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        // Only a canonical decimal PID names a process; `0` means the namespace
-        // is unknown, so nothing can be judged stale.
-        if pid.parse::<u32>().map(|value| value.to_string()).as_deref() != Ok(pid)
-            || namespace == "0"
-            || owner_namespace != namespace
-        {
-            continue;
-        }
-        let owned = entry
-            .metadata()
-            .is_ok_and(|meta| meta.is_dir() && meta.uid() == me.uid());
-        if owned && !Path::new("/proc").join(pid).exists() {
-            owner_writable(&entry.path());
-            drop(fs::remove_dir_all(entry.path()));
-        }
-    }
-}
-
-/// Restores owner access on directories so read-only trees left by tests
-/// do not block removal.
-fn owner_writable(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        drop(fs::set_permissions(dir, fs::Permissions::from_mode(0o700)));
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    owner_writable(&entry.path());
-                }
-            }
-        }
+impl std::ops::Deref for Project {
+    type Target = SharedProject;
+    fn deref(&self) -> &SharedProject {
+        &self.0
     }
 }
 
@@ -419,168 +153,14 @@ fn exec_hash_tests_grouped(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// With `autotests = false` a `tests/*.rs` file that is not a module of
-/// `tests/it/main.rs` would silently never build; reject that, a commented-out
-/// module line, and a manifest that lets Cargo build each file separately again.
-fn integration_tests_included(root: &Path) -> Result<()> {
-    let manifest = fs::read_to_string(root.join("Cargo.toml"))?;
-    if !manifest
-        .lines()
-        .any(|line| line.trim() == "autotests = false")
-    {
-        return Err(
-            "Cargo.toml must set `autotests = false` for the single `it` test binary".into(),
-        );
-    }
-    let index = fs::read_to_string(root.join("tests/it/main.rs"))?;
-    let modules: Vec<&str> = index
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("#[path = \"../"))
-        .collect();
-    for entry in fs::read_dir(root.join("tests"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "rs") {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("non-UTF8 integration-test file name")?;
-            if !modules.contains(&format!("#[path = \"../{name}\"]").as_str()) {
-                return Err(format!("tests/{name} is not a module of tests/it/main.rs").into());
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn run(root: &Path, program: &str, args: &[&str]) -> Result<()> {
-    eprintln!("xtask: {program} {}", args.join(" "));
-    if !helper(root, program).args(args).status()?.success() {
-        return Err(format!("{program} failed").into());
-    }
-    Ok(())
-}
-
-fn tool_name_valid(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 40
-        && name.as_bytes()[0].is_ascii_lowercase()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-fn check_destination(root: &Path, relative: &Path) -> Result<()> {
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        if !matches!(component, std::path::Component::Normal(_)) {
-            return Err("invalid generated path".into());
-        }
-        path.push(component);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err("generated path has a symlink ancestor".into());
-        }
-    }
-    Ok(())
-}
-
-/// Detect whether default and all-feature gates can differ from Cargo metadata v1.
-/// Only nonempty, complete workspace membership with empty feature maps returns false;
-/// dependency features are irrelevant, while implicit optional features count as features.
-fn workspace_has_features(metadata: &Value) -> bool {
-    let Some(members) = metadata["workspace_members"]
-        .as_array()
-        .filter(|members| !members.is_empty())
-    else {
-        return true;
-    };
-    let Some(packages) = metadata["packages"].as_array() else {
-        return true;
-    };
-    members.iter().any(|member| {
-        member.as_str().is_none()
-            || !packages
-                .iter()
-                .find(|package| package["id"] == *member)
-                .and_then(|package| package["features"].as_object())
-                .is_some_and(|features| features.is_empty())
-    })
-}
-
-/// True unless complete metadata proves that no workspace member has a library
-/// target, the only kind cargo doctests.
-fn workspace_has_doctests(metadata: &Value) -> bool {
-    let Some(members) = metadata["workspace_members"]
-        .as_array()
-        .filter(|members| !members.is_empty())
-    else {
-        return true;
-    };
-    let Some(packages) = metadata["packages"].as_array() else {
-        return true;
-    };
-    members.iter().any(|member| {
-        member.as_str().is_none()
-            || !packages
-                .iter()
-                .find(|package| package["id"] == *member)
-                .and_then(|package| package["targets"].as_array())
-                .is_some_and(|targets| {
-                    targets.iter().all(|target| {
-                        target["kind"]
-                            .as_array()
-                            .is_some_and(|kinds| !kinds.contains(&json!("lib")))
-                    })
-                })
-    })
-}
-
 impl Project {
     /// Read product manifests and locked Cargo metadata without changing the lockfile.
     /// Reuse that metadata for output paths and feature gates; propagate I/O, parsing,
     /// missing identity and helper errors before running the requested command.
-    fn load() -> Result<Self> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .ok_or("missing project root")?
-            .to_path_buf();
-        let manifest: toml::Value = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
-        let family: toml::Value = toml::from_str(&fs::read_to_string(root.join("family.toml"))?)?;
-        let name = manifest["package"]["name"]
-            .as_str()
-            .ok_or("package name missing")?
-            .to_owned();
-        let version = manifest["workspace"]["package"]["version"]
-            .as_str()
-            .ok_or("workspace version missing")?
-            .to_owned();
-        let metadata: Value = serde_json::from_slice(&capture(
-            &root,
-            "cargo",
-            &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-            120,
-        )?)?;
-        let target_dir = PathBuf::from(
-            metadata["target_directory"]
-                .as_str()
-                .ok_or("target_directory missing")?,
-        );
-        let has_features = workspace_has_features(&metadata);
-        let has_doctests = workspace_has_doctests(&metadata);
-        Ok(Self {
-            root,
-            name,
-            version,
-            target_dir,
-            has_features,
-            has_doctests,
-            manifest,
-            family,
-        })
-    }
-    pub(crate) fn binary(&self, release: bool) -> PathBuf {
-        self.target_dir
-            .join(if release { "release" } else { "debug" })
-            .join(&self.name)
+    fn load() -> agent_mcp_xtask::Result<Self> {
+        Ok(Self(SharedProject::load(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?))
     }
     fn build(&self, release: bool) -> Result<()> {
         let mut args = vec![
@@ -955,38 +535,6 @@ pub(crate) fn current_state_schema(root: &Path) -> Result<u32> {
     u32::try_from(version).map_err(|_| "SCHEMA_VERSION is negative".into())
 }
 
-pub(crate) fn files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                return Err("managed trees must not contain symlinks".into());
-            }
-            if entry.file_name() == "target" || entry.file_name() == ".git" {
-                continue;
-            }
-            if kind.is_dir() {
-                walk(base, &path, out)?;
-            } else if kind.is_file() {
-                if entry.metadata()?.len() > 4 * 1024 * 1024 {
-                    return Err("managed file too large".into());
-                }
-                out.insert(path.strip_prefix(base)?.to_owned(), fs::read(path)?);
-            } else {
-                return Err("special managed file".into());
-            }
-        }
-        Ok(())
-    }
-    let mut out = BTreeMap::new();
-    walk(root, root, &mut out)?;
-    Ok(out)
-}
 fn main_result() -> Result<()> {
     let command = Cli::parse().command;
     let project = Project::load()?;
@@ -1103,20 +651,29 @@ mod tests {
         assert!(workspace_has_features(&json!({})));
     }
 
-    /// Doctests are skipped only when every workspace member is provably binary-only.
+    /// Doctests are skipped only when complete metadata proves every target opts out.
+    /// Cargo marks binaries `doctest = false` and libraries `doctest = true`.
     #[test]
     fn workspace_doctest_gate_is_conservative() {
         let bin_only = json!([
-            {"id": "application", "targets": [{"kind": ["bin"]}]},
-            {"id": "xtask", "targets": [{"kind": ["bin"]}]}
+            {"id": "application", "targets": [{"kind": ["bin"], "doctest": false}]},
+            {"id": "xtask", "targets": [{"kind": ["bin"], "doctest": false}]}
         ]);
         assert!(!workspace_has_doctests(
             &json!({"workspace_members": ["application", "xtask"], "packages": bin_only})
         ));
         assert!(workspace_has_doctests(
             &json!({"workspace_members": ["application", "xtask"], "packages": [
-                {"id": "application", "targets": [{"kind": ["bin"]}]},
-                {"id": "xtask", "targets": [{"kind": ["proc-macro", "lib"]}]}
+                {"id": "application", "targets": [{"kind": ["bin"], "doctest": false}]},
+                {"id": "xtask", "targets": [
+                    {"kind": ["proc-macro", "lib"], "doctest": false},
+                    {"kind": ["lib"], "doctest": true}
+                ]}
+            ]})
+        ));
+        assert!(workspace_has_doctests(
+            &json!({"workspace_members": ["application"], "packages": [
+                {"id": "application", "targets": []}
             ]})
         ));
         for metadata in [

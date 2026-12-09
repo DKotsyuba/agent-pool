@@ -13,6 +13,7 @@ serde_json.workspace = true
 toml.workspace = true
 semver.workspace = true
 agent-mcp-delivery.workspace = true
+agent-mcp-xtask.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -13,6 +13,23 @@
   Delivery checks are consumer-owned in `tests/delivery.rs`. The shared library
   refuses some layout drift that the private copy tolerated or repaired; see
   README "Existing installation: preflight and recovery".
+- `cargo xtask` takes workspace discovery, helper commands, managed-tree checks, test scratch
+  and release text helpers from the shared library `agent-mcp-xtask` (same source, pinned by
+  commit). Commands, their output and error messages are unchanged. Helper environment and
+  test scratch follow the shared policy: the stale test-scratch sweep removes only
+  `xtask-<pid>-<pidns>-<16 hex>` directories of exited processes in the same PID namespace
+  and leaves oddly named entries alone; the tmpfs capability probe runs with the scrubbed
+  helper environment; a helper that cannot be waited on is reaped; and the doctest gate
+  reads Cargo's per-target `doctest` flag instead of looking for a library target (same
+  result for this binary-only workspace).
+- The service takes the bounded file read from the shared library `agent-mcp-fs` (same
+  source, pinned by commit) for configuration, credentials and procfs facts. An oversize
+  file still fails as `invalid` (configuration, credentials) or as a refused procfs fact;
+  the oversize diagnostic is now the shared `InvalidData` kind instead of a local message.
+  The private-directory checks and the completion-key publication stay local: the shared
+  directory policy compares the effective UID where Pool checks the configured UID, refuses
+  special mode bits and symlinks in any ancestor, and the shared staging names are not what
+  the key startup sweep recognises.
 
 ## 0.5.0
 
