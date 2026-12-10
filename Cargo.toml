@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/mcp-presentation", "crates/family-delivery", "xtask"]
+members = ["xtask"]
 default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.5"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
@@ -16,15 +16,23 @@ clap = { version = "4.5", features = ["derive"] }
 minijinja = { version = "=2.24.0", default-features = false, features = ["serde", "fuel"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip", "raw_value"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net", "sync", "signal", "time", "process"] }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 uuid = { version = "=1.26.1", features = ["v4"] }
 # Agent Bridge v0.9.0; pinned by rev for immutability.
-bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "86570857b80a3ea9cf383af19afa8bfccd2f6d99" }
+bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "58851e06f64c9fe8e720b68ea4f1131cb847ce44" }
 sha2 = "0.10"
 # Shared display-name vocabulary for the whole agent-mcp stack; pinned by rev (tag names-v0.1.0).
 agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" }
+# Shared MCP text presentation; pinned by commit (stack rule: rev, never tag). Tag presentation-v0.1.0.
+agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
+# Shared single-binary packaging, verification, install and rollback; pinned by commit. Tag delivery-v0.1.0.
+agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
+# Pinned by commit; tag xtask-v0.1.0.
+agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
+# Pinned by commit; tag fs-v0.1.0.
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "8cacfa3ab40bee9c5b7ce87fe573071180948b40" }
 fs2 = "0.4"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "=1.9.0"
@@ -44,8 +52,9 @@ autotests = false
 [dependencies]
 chrono.workspace = true
 clap.workspace = true
-mcp-presentation = { path = "crates/mcp-presentation" }
-family-delivery = { path = "crates/family-delivery" }
+agent-mcp-presentation.workspace = true
+agent-mcp-delivery.workspace = true
+agent-mcp-fs.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

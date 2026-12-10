@@ -2887,6 +2887,7 @@ async fn chat_backlog_digest_orders_and_bounds_publications()
                 let params = freeze_backlog_notice(store, effect.clone(), 121)?;
                 let after = crate::observer::now()?;
                 assert_eq!(params.kind, "pool.chat-digest");
+                assert_eq!(params.mode, bridge_sdk::bridge_protocol::Mode::Auto);
                 assert!(!params.urgent);
                 assert!((before + 121_000..=after + 121_000).contains(
                     &params.expires_at_ms.ok_or(Fault::Internal)?
@@ -3278,3 +3279,6 @@ async fn chat_stall_requires_terminal_run_status_for_every_member()
     }
     Ok(())
 }
+
+#[path = "chat_add_members_tests.rs"]
+mod add_members;

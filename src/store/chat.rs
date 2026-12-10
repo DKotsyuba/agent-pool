@@ -345,13 +345,18 @@ pub(crate) fn bind_owner(
     )?;
     {
         let mut stmt = tx.prepare(
-            "SELECT id,data FROM (
+            "WITH recent AS (
                 SELECT id,data FROM events WHERE pool=?1
                 AND (json_extract(data,'$.kind') IN ('owner_message','pool_completed')
                     OR (json_extract(data,'$.audience') IS NULL
                         AND json_extract(data,'$.kind') IN ('member_execution_failed','member_resume_attempt','member_resume_outcome')))
                 ORDER BY id DESC LIMIT ?2
-            ) ORDER BY id",
+            )
+            SELECT id,data FROM recent
+            UNION ALL
+            SELECT id,data FROM events WHERE pool=?1
+                AND json_extract(data,'$.kind') IN ('seat_joined','seats_add_refused','seats_add_expired','seats_join_expired')
+            ORDER BY id",
         )?;
         let mut rows = stmt.query(params![pool_id, OWNER_NOTICE_BACKLOG])?;
         while let Some(row) = rows.next()? {
@@ -451,9 +456,13 @@ pub(super) fn commit_agreement(
         None,
     )?;
     queue_chat_notices(db, pool, roster, &event, None)?;
-    let mut ballots = Vec::with_capacity(roster.len());
-    for binding in roster {
-        let seat_id = &binding.member.member_id;
+    close_batches(db, &pool.pool_id)?;
+    let mut ballots = Vec::with_capacity(proposal.voters.len());
+    for seat_id in &proposal.voters {
+        let binding = roster
+            .iter()
+            .find(|binding| &binding.member.member_id == seat_id)
+            .ok_or(Fault::Internal)?;
         let ballot = proposal.votes.get(seat_id).ok_or(Fault::Internal)?;
         ballots.push(AgreementBallot {
             seat_id: seat_id.clone(),
@@ -492,6 +501,8 @@ pub(super) fn commit_agreement(
 #[derive(Serialize, serde::Deserialize)]
 pub(crate) struct ChatBatch {
     pub closed: bool,
+    /// Admission deadline for a pending add batch.
+    pub admission_deadline_ms: Option<i64>,
     pub id: String,
     pub pool_id: String,
     pub request_key: String,
@@ -501,6 +512,19 @@ pub(crate) struct ChatBatch {
     pub state: String,
 }
 
+/// Durable discriminator in the existing integer is_start column.
+#[derive(Clone, Copy)]
+#[repr(i64)]
+enum BatchKind {
+    Replace = 0,
+    Start = 1,
+    Add = 2,
+}
+
+/// Time allowed for each add-members admission and onboarding phase.
+const ADD_PHASE_MS: i64 = 600_000;
+
+/// Looks up a launch key in the creation or existing-roster namespace.
 fn batch_by_key(
     db: &Connection,
     pool: Option<&str>,
@@ -508,7 +532,7 @@ fn batch_by_key(
     digest: &str,
 ) -> Result<Option<ChatBatch>, Fault> {
     let previous: Option<(String, String)> = db.query_row(
-        "SELECT id,digest FROM chat_batches WHERE request_key=?1 AND ((?2 IS NULL AND is_start=1) OR (pool=?2 AND is_start=0))",
+        "SELECT id,digest FROM chat_batches WHERE request_key=?1 AND ((?2 IS NULL AND is_start=1) OR (pool=?2 AND is_start<>1))",
         params![key, pool], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     previous
         .map(|(id, previous_digest)| {
@@ -520,14 +544,38 @@ fn batch_by_key(
         .transpose()
 }
 
+/// Loads the exact batch and whether dispatch has switched to receipt-only recovery.
 fn batch_by_id(db: &Connection, id: &str) -> Result<ChatBatch, Fault> {
-    let (pool_id, jobs, old_agent_id, run_store, state, request_key): (String, String, _, _, _, _) = db.query_row(
-        "SELECT pool,jobs,old_agent_id,run_store,state,request_key FROM chat_batches WHERE id=?1",
+    let (
+        pool_id,
+        jobs,
+        old_agent_id,
+        run_store,
+        state,
+        request_key,
+        receipt_only,
+        admission_deadline_ms,
+    ): (String, String, _, _, _, _, bool, _) = db.query_row(
+        "SELECT pool,jobs,old_agent_id,run_store,state,request_key,closed_at_ms IS NOT NULL,
+                CASE WHEN state='pending' THEN d.expires_ms END
+         FROM chat_batches LEFT JOIN chat_add_deadlines d ON d.batch=id WHERE id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        },
     )?;
     Ok(ChatBatch {
-        closed: pool(db, &pool_id)?.0.closed,
+        closed: receipt_only || pool(db, &pool_id)?.0.closed,
+        admission_deadline_ms,
         id: id.into(),
         pool_id,
         request_key,
@@ -610,6 +658,7 @@ fn make_job(
     })
 }
 
+/// Stores the frozen batch after checking the serialized Run payload bound.
 fn save_batch(
     db: &Connection,
     pool_id: &str,
@@ -617,7 +666,7 @@ fn save_batch(
     digest: &str,
     jobs: Vec<BatchJob>,
     old_agent_id: Option<String>,
-    is_replacement: bool,
+    kind: BatchKind,
 ) -> Result<ChatBatch, Fault> {
     let batch_id = format!("agent-pool.chat.{}", id());
     let payload = encode(&jobs)?;
@@ -625,7 +674,7 @@ fn save_batch(
         return Err(Fault::Invalid);
     }
     db.execute("INSERT INTO chat_batches(id,pool,request_key,digest,jobs,old_agent_id,is_start) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![batch_id,pool_id,key,digest,payload,old_agent_id,!is_replacement])?;
+        params![batch_id,pool_id,key,digest,payload,old_agent_id,kind as i64])?;
     batch_by_id(db, &batch_id)
 }
 
@@ -679,7 +728,7 @@ pub(crate) fn start(store: &mut Store, input: Start, starter_uid: u32) -> Result
         &digest,
         jobs,
         None,
-        false,
+        BatchKind::Start,
     )?;
     tx.commit()?;
     Ok(batch)
@@ -690,8 +739,8 @@ pub(crate) fn replace(store: &mut Store, input: ReplaceSeat) -> Result<ChatBatch
     let digest = format!("{:x}", Sha256::digest(encode(&input)?));
     let Change {
         pool_id,
-        expected_revision,
         request_key,
+        ..
     } = &input.change;
     identifier(request_key)?;
     identifier(pool_id)?;
@@ -705,23 +754,7 @@ pub(crate) fn replace(store: &mut Store, input: ReplaceSeat) -> Result<ChatBatch
     if let Some(batch) = batch_by_key(&tx, Some(pool_id), request_key, &digest)? {
         return Ok(batch);
     }
-    let (mut pool, _) = pool(&tx, pool_id)?;
-    if pool.closed {
-        return Err(Fault::Closed);
-    }
-    if agreement(&tx, pool_id, None)?.is_some() {
-        return Err(Fault::Completed);
-    }
-    if pool.revision != *expected_revision {
-        return Err(Fault::Stale);
-    }
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chat_batches WHERE pool=?1 AND state='pending')",
-        [pool_id],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err(Fault::Conflict);
-    }
+    let mut pool = roster_launch_pool(&tx, &input.change)?;
     let old = bindings(&tx, pool_id)?
         .into_iter()
         .find(|b| b.member.member_id == input.member_id)
@@ -746,9 +779,154 @@ pub(crate) fn replace(store: &mut Store, input: ReplaceSeat) -> Result<ChatBatch
         None,
     )?;
     queue_chat_notices(&tx, &pool, std::slice::from_ref(&old), &event, None)?;
-    let batch = save_batch(&tx, pool_id, request_key, &digest, vec![job], prior, true)?;
+    let batch = save_batch(
+        &tx,
+        pool_id,
+        request_key,
+        &digest,
+        vec![job],
+        prior,
+        BatchKind::Replace,
+    )?;
     tx.commit()?;
     Ok(batch)
+}
+
+/// Checks first-execution fences after an authorized roster launch replay lookup.
+fn roster_launch_pool(db: &Connection, change: &Change) -> Result<Pool, Fault> {
+    let pool_id = &change.pool_id;
+    let (pool, _) = pool(db, pool_id)?;
+    if pool.closed {
+        return Err(Fault::Closed);
+    }
+    if agreement(db, pool_id, None)?.is_some() {
+        return Err(Fault::Completed);
+    }
+    if pool.revision != change.expected_revision {
+        return Err(Fault::Stale);
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_batches WHERE pool=?1 AND state='pending')",
+        [pool_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Fault::Conflict);
+    }
+    Ok(pool)
+}
+
+/// Atomically reserves all requested seats while leaving an open ballot frozen.
+pub(crate) fn add_members(store: &mut Store, input: AddMembers) -> Result<ChatBatch, Fault> {
+    let Change {
+        pool_id,
+        request_key,
+        ..
+    } = &input.change;
+    identifier(pool_id)?;
+    identifier(request_key)?;
+    if input.change.expected_revision == 0 || !(1..=MAX_MEMBERS).contains(&input.members.len()) {
+        return Err(Fault::Invalid);
+    }
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(encode(&("pool_add_members", &input.members))?)
+    );
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !enabled(&tx, pool_id)? {
+        return Err(Fault::Forbidden);
+    }
+    if let Some(batch) = batch_by_key(&tx, Some(pool_id), request_key, &digest)? {
+        return Ok(batch);
+    }
+    let mut pool = roster_launch_pool(&tx, &input.change)?;
+    let (current, last_slot): (u16, Option<String>) = tx.query_row(
+        "SELECT count(*), max(s.slot) FROM members m JOIN member_slots s ON s.member=m.id
+         WHERE m.pool=?1 AND m.current=1",
+        [pool_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if usize::from(current) + input.members.len() > MAX_MEMBERS {
+        return Err(Fault::Conflict);
+    }
+    // The prefix sorts appended slots after legacy two-digit slots. A gap
+    // left by an expired seat never changes the order of the surviving seats.
+    let last = last_slot.as_deref().map_or(Ok(0), |slot| {
+        slot.trim_start_matches('~')
+            .parse::<u64>()
+            .map_err(|_| Fault::Internal)
+    })?;
+    let jobs = input
+        .members
+        .into_iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let slot = last.checked_add(index as u64 + 1).ok_or(Fault::Internal)?;
+            make_job(&tx, &pool, member, &format!("~{slot:020}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = jobs
+        .iter()
+        .map(|job| job.member_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    pool.revision = pool.revision.checked_add(1).ok_or(Fault::Internal)?;
+    save_pool(&tx, &pool)?;
+    append_event(
+        &tx,
+        &pool,
+        "seats_add_requested",
+        Author::Leader,
+        format!("Reserved seats {ids}. Run admission is pending."),
+        None,
+    )?;
+    let mut batch = save_batch(
+        &tx,
+        pool_id,
+        request_key,
+        &digest,
+        jobs,
+        None,
+        BatchKind::Add,
+    )?;
+    let deadline = receipt_clock()? + ADD_PHASE_MS;
+    tx.execute(
+        "INSERT INTO chat_add_deadlines(batch,expires_ms) VALUES (?1,?2)",
+        params![batch.id, deadline],
+    )?;
+    batch.admission_deadline_ms = Some(deadline);
+    tx.commit()?;
+    Ok(batch)
+}
+
+/// Identifies a seat reserved by the owner add-members workflow.
+pub(super) fn is_added_seat(db: &Connection, pool: &str, member: &str) -> Result<bool, Fault> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_batches b, json_each(b.jobs) j WHERE b.pool=?1 AND b.is_start=?2 AND json_extract(j.value,'$.member_id')=?3)",
+        params![pool, BatchKind::Add as i64, member],
+        |row| row.get(0),
+    )?)
+}
+
+/// Refuses onboarding after the durable join deadline even if the sweep has yet to run.
+pub(super) fn check_add_join_deadline(
+    db: &Connection,
+    pool: &str,
+    member: &str,
+) -> Result<(), Fault> {
+    let expired: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_add_deadlines d JOIN chat_batches b ON b.id=d.batch,
+            json_each(b.jobs) j WHERE b.pool=?1 AND b.state='admitted'
+            AND json_extract(j.value,'$.member_id')=?2 AND d.expires_ms<=?3)",
+        params![pool, member, receipt_clock()?],
+        |r| r.get(0),
+    )?;
+    if expired {
+        Err(Fault::JoinDeadlineElapsed)
+    } else {
+        Ok(())
+    }
 }
 
 /// Name a chat seat shows once Run admitted it: the Run display name when the
@@ -765,8 +943,9 @@ pub(crate) fn fence(
     run_store_id: &str,
 ) -> Result<ChatBatch, Fault> {
     store.db.execute(
-        "UPDATE chat_batches SET run_store=?2 WHERE id=?1 AND run_store IS NULL AND state='pending'",
-        params![batch, run_store_id],
+        "UPDATE chat_batches SET run_store=?2 WHERE id=?1 AND run_store IS NULL AND state='pending'
+         AND NOT EXISTS(SELECT 1 FROM chat_add_deadlines WHERE batch=?1 AND expires_ms<=?3)",
+        params![batch, run_store_id, receipt_clock()?],
     )?;
     batch_by_id(&store.db, batch)
 }
@@ -783,6 +962,7 @@ pub(crate) fn admitted(
     let tx = store
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut late_seats = Vec::new();
     for (job, row) in batch.jobs.iter().zip(rows) {
         let (mut binding, current) = binding_any(&tx, &job.member_id)?;
         let first_admission = binding.run_id.is_none();
@@ -800,18 +980,44 @@ pub(crate) fn admitted(
             binding.member.name = seat_name(None, run_agent_id);
         }
         save_binding(&tx, &binding, current)?;
+        if first_admission && current {
+            late_seats.push(binding);
+        }
     }
-    tx.execute(
-        "UPDATE chat_batches SET state='admitted' WHERE id=?1",
+    if tx.execute(
+        "UPDATE chat_batches SET state='admitted' WHERE id=?1 AND state='pending'",
         [&batch.id],
-    )?;
+    )? != 0
+    {
+        tx.execute(
+            "UPDATE chat_add_deadlines SET expires_ms=?2 WHERE batch=?1",
+            params![batch.id, receipt_clock()? + ADD_PHASE_MS],
+        )?;
+    }
+    if !late_seats.is_empty()
+        && let Some(record) = agreement(&tx, &batch.pool_id, None)?
+    {
+        let (pool, _) = pool(&tx, &batch.pool_id)?;
+        let raw: String = tx.query_row(
+            "SELECT data FROM events WHERE pool=?1 AND id=?2",
+            params![batch.pool_id, record.event_id],
+            |row| row.get(0),
+        )?;
+        let mut event: Event = decode(&raw)?;
+        event.event_id = record.event_id.parse().map_err(|_| Fault::Internal)?;
+        queue_chat_notices(&tx, &pool, &late_seats, &event, None)?;
+    }
     tx.commit()?;
     Ok(())
 }
 
-/// Settles never-sent work and timestamps possible sends for receipt-only recovery.
+/// Fences dispatch at closure or agreement and leaves possible sends for receipt lookup.
 pub(super) fn close_batches(db: &Connection, pool: &str) -> Result<(), Fault> {
     db.execute("UPDATE chat_batches SET state=CASE WHEN run_store IS NULL THEN 'not_launched' ELSE state END, closed_at_ms=?2 WHERE pool=?1 AND state='pending'",params![pool,receipt_clock()?])?;
+    db.execute(
+        "DELETE FROM chat_add_deadlines WHERE batch IN (SELECT id FROM chat_batches WHERE pool=?1)",
+        [pool],
+    )?;
     Ok(())
 }
 
@@ -826,11 +1032,118 @@ pub(super) fn is_notice(db: &Connection, effect: &str) -> Result<bool, Fault> {
 
 /// Settles a pending batch with definitive Run evidence.
 pub(crate) fn settle_batch(store: &mut Store, id: &str, state: &str) -> Result<(), Fault> {
-    store.db.execute(
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
         "UPDATE chat_batches SET state=?2 WHERE id=?1 AND state='pending'",
         params![id, state],
     )?;
+    if updated != 0
+        && state == "refused"
+        && tx.query_row(
+            "SELECT is_start FROM chat_batches WHERE id=?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )? == BatchKind::Add as i64
+    {
+        tx.execute("DELETE FROM chat_add_deadlines WHERE batch=?1", [id])?;
+        let batch = batch_by_id(&tx, id)?;
+        let (mut pool, _) = pool(&tx, &batch.pool_id)?;
+        if !pool.closed && agreement(&tx, &pool.pool_id, None)?.is_none() {
+            for job in &batch.jobs {
+                let (binding, _) = binding_any(&tx, &job.member_id)?;
+                save_binding(&tx, &binding, false)?;
+            }
+            pool.revision = pool.revision.checked_add(1).ok_or(Fault::Internal)?;
+            save_pool(&tx, &pool)?;
+        }
+        let ids = batch
+            .jobs
+            .iter()
+            .map(|job| job.member_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let event = append_event(
+            &tx,
+            &pool,
+            "seats_add_refused",
+            Author::Service,
+            format!("Run refused admission for seats {ids}."),
+            None,
+        )?;
+        queue_chat_notices(&tx, &pool, &[], &event, None)?;
+    }
+    tx.commit()?;
     Ok(())
+}
+
+/// Retires one expired added group or its unjoined seats, preserving any frozen electorate.
+pub(crate) fn expire_add_batch(store: &mut Store) -> Result<(), Fault> {
+    let tx = store
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let due: Option<String> = tx.query_row(
+        "SELECT batch FROM chat_add_deadlines WHERE expires_ms<=?1 ORDER BY expires_ms,batch LIMIT 1",
+        [receipt_clock()?],
+        |r| r.get(0),
+    ).optional()?;
+    if let Some(id) = due {
+        let batch = batch_by_id(&tx, &id)?;
+        tx.execute("DELETE FROM chat_add_deadlines WHERE batch=?1", [&id])?;
+        if matches!(batch.state.as_str(), "pending" | "admitted") && !batch.closed {
+            retire_expired_add(&tx, &batch)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Retires current pending seats and journals the phase that elapsed.
+fn retire_expired_add(db: &Connection, batch: &ChatBatch) -> Result<(), Fault> {
+    let mut retired = Vec::new();
+    for job in &batch.jobs {
+        let (binding, current) = binding_any(db, &job.member_id)?;
+        if current && binding.member.state == MemberState::Pending {
+            save_binding(db, &binding, false)?;
+            retired.push(binding);
+        }
+    }
+    if retired.is_empty() {
+        return Ok(());
+    }
+    let (mut pool, _) = pool(db, &batch.pool_id)?;
+    pool.revision = pool.revision.checked_add(1).ok_or(Fault::Internal)?;
+    save_pool(db, &pool)?;
+    let ids = retired
+        .iter()
+        .map(|b| b.member.member_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (kind, body) = if batch.state == "pending" {
+        db.execute(
+            "UPDATE chat_batches SET state='admission_expired' WHERE id=?1",
+            [&batch.id],
+        )?;
+        let outcome = if batch.run_store.is_some() {
+            "Run admission is unconfirmed."
+        } else {
+            "No Run submission occurred."
+        };
+        (
+            "seats_add_expired",
+            format!(
+                "Admission deadline elapsed for seats {ids}. {outcome} Pool retired the seats."
+            ),
+        )
+    } else {
+        (
+            "seats_join_expired",
+            format!("Join deadline elapsed for seats {ids}. Pool retired the seats."),
+        )
+    };
+    let event = append_event(db, &pool, kind, Author::Service, body, None)?;
+    queue_chat_notices(db, &pool, &retired, &event, None)
 }
 
 /// Synthetic storage principal shared by all kernel-authorized owners.
@@ -1139,6 +1452,19 @@ pub(crate) fn get(db: &Connection, input: GetPool, seat: Option<&str>) -> Result
                 vote.validity = None;
             }
         }
+        if query.section == Section::Proposal
+            && let Some(member) = seat
+            && let Reply::View(page) = &reply
+            && page.pool.proposal.as_ref().is_some_and(|p| {
+                p.state == ProposalState::Open && !p.voters.iter().any(|voter| voter == member)
+            })
+            && let Reply::View(page) = reply
+        {
+            return Ok(ChatReply::Proposal {
+                page,
+                not_in_electorate: true,
+            });
+        }
         return Ok(ChatReply::Existing(reply));
     }
     if input.after.is_some() || input.field.is_some() {
@@ -1208,9 +1534,13 @@ pub(crate) fn get(db: &Connection, input: GetPool, seat: Option<&str>) -> Result
     Ok(ChatReply::Overview(Overview {
         latest_admission: db
             .query_row(
-                "SELECT CASE WHEN state='pending' AND closed_at_ms<=?2-900000
-                    THEN 'launch unconfirmed (closed pool)' ELSE state END
-                  FROM chat_batches WHERE pool=?1 ORDER BY rowid DESC LIMIT 1",
+                "SELECT CASE
+                    WHEN state='pending' AND d.expires_ms<=?2 THEN 'add-members admission deadline elapsed'
+                    WHEN state='pending' AND d.expires_ms IS NOT NULL THEN 'pending add-members admission'
+                    WHEN state='pending' AND closed_at_ms<=?2-900000 THEN 'launch unconfirmed (closed pool)'
+                    ELSE state END
+                  FROM chat_batches b LEFT JOIN chat_add_deadlines d ON d.batch=b.id
+                  WHERE pool=?1 ORDER BY b.rowid DESC LIMIT 1",
                 params![input.pool_id, receipt_clock()?],
                 |row| row.get(0),
             )
@@ -1361,15 +1691,26 @@ pub(super) fn queue_chat_notices(
         }
         return Ok(());
     }
+    if matches!(
+        event.kind.as_str(),
+        "seat_joined" | "seats_add_refused" | "seats_add_expired" | "seats_join_expired"
+    ) && let Some(address) = self::owner_address(db, &pool.pool_id)?
+    {
+        queue_owner_notice(db, &pool.pool_id, &address, event, None)?;
+    }
     // Final notices remain eligible after the recipient's access is revoked.
-    let closing = matches!(event.kind.as_str(), "pool_closed" | "seat_replaced");
+    let closing = matches!(
+        event.kind.as_str(),
+        "pool_closed" | "seat_replaced" | "seats_join_expired"
+    );
     if pool.closed && !closing {
         return Ok(());
     }
     let text = match event.kind.as_str() {
-        "member_execution_failed" | "member_resume_attempt" | "member_resume_outcome" => {
-            event.body.clone()
-        }
+        "member_execution_failed"
+        | "member_resume_attempt"
+        | "member_resume_outcome"
+        | "seat_joined" => event.body.clone(),
         "message" | "direct_message" => message_notice(event, roster),
         "proposal_opened" => {
             let proposal = pool.proposal.as_ref().ok_or(Fault::Internal)?;
@@ -1383,6 +1724,10 @@ pub(super) fn queue_chat_notices(
             "Pool closed. Seat access ended. Call finish to close your execution.".into()
         }
         "seat_replaced" => "Your seat was replaced. Call finish to close your execution.".into(),
+        "seats_join_expired" => {
+            "Your join deadline elapsed. Seat access ended. Call finish to close your execution."
+                .into()
+        }
         "pool_completed" => format!(
             "{}. The leader can read the agreement with pool_completion_get. Call finish to close your execution.",
             event.body.trim_end_matches('.')
@@ -1402,6 +1747,7 @@ pub(super) fn queue_chat_notices(
                 .as_ref()
                 .is_some_and(|recipient| recipient != member)
             || binding.run_id.is_none()
+            || (event.kind == "seat_joined" && binding.member.state != MemberState::Active)
             || (!closing && !binding_any(db, member)?.1)
             || event
                 .audience
@@ -1841,6 +2187,27 @@ pub(super) fn migrate_stalls(db: &Connection) -> Result<(), Fault> {
         "CREATE TABLE IF NOT EXISTS chat_stalls(pool TEXT PRIMARY KEY REFERENCES chat_pools(pool), data TEXT NOT NULL);
          PRAGMA user_version=24;",
     )?;
+    Ok(())
+}
+
+/// Gives retained v24 additions a fresh deadline for their current launch or join phase.
+pub(super) fn migrate_add_deadlines(db: &Connection) -> Result<(), Fault> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS chat_add_deadlines(
+            batch TEXT PRIMARY KEY REFERENCES chat_batches(id), expires_ms INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS chat_add_deadline_order ON chat_add_deadlines(expires_ms,batch);",
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO chat_add_deadlines(batch,expires_ms)
+         SELECT b.id,?2 FROM chat_batches b JOIN pools p ON p.id=b.pool
+         WHERE b.is_start=?1 AND b.state IN ('pending','admitted') AND b.closed_at_ms IS NULL
+         AND json_extract(p.data,'$.closed')=0
+         AND NOT EXISTS(SELECT 1 FROM chat_agreements a WHERE a.pool=b.pool)
+         AND EXISTS(SELECT 1 FROM json_each(b.jobs) j JOIN members m ON m.id=json_extract(j.value,'$.member_id')
+             WHERE m.current=1 AND json_extract(m.data,'$.member.state')='pending')",
+        params![BatchKind::Add as i64, receipt_clock()? + ADD_PHASE_MS],
+    )?;
+    db.execute_batch("PRAGMA user_version=25;")?;
     Ok(())
 }
 

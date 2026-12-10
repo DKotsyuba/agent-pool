@@ -1,5 +1,6 @@
 //! Three-way, read-only update plans. Never execute code from the proposed template.
-use crate::{Project, Result, files};
+use crate::{Project, Result};
+use agent_mcp_xtask::files;
 use clap::Subcommand;
 use serde::Serialize;
 use std::{

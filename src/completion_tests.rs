@@ -2219,7 +2219,7 @@ fn downgrade_for_completion_test(db: &rusqlite::Connection, version: i64) {
 #[test]
 fn p3_completion_migration_history_and_downgrade() {
     assert_eq!(
-        i64::from(family_delivery::CURRENT_STATE_SCHEMA),
+        i64::from(crate::CURRENT_STATE_SCHEMA),
         completion::SCHEMA_VERSION
     );
     for prior in [9, 10, 11] {
