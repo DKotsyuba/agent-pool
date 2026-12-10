@@ -252,3 +252,7 @@ remain readable and their historical notices remain in the journal.
 
 When upgrading to 0.2.4, keep a pre-upgrade database backup if you may need
 to roll back. Version 0.2.3 refuses to open a store migrated to schema v20.
+
+## Agent skill
+
+[`skills/agent-pool/SKILL.md`](skills/agent-pool/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
