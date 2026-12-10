@@ -17,7 +17,7 @@ dependencies = [
 [[package]]
 name = "agent-mcp-fs"
 version = "0.1.0"
-source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=6812de73119afb8640e6bd9d215d0352aaa1331d#6812de73119afb8640e6bd9d215d0352aaa1331d"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=8cacfa3ab40bee9c5b7ce87fe573071180948b40#8cacfa3ab40bee9c5b7ce87fe573071180948b40"
 dependencies = [
  "getrandom",
  "rustix",

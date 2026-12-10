@@ -32,7 +32,7 @@ agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev 
 # Pinned by commit; tag xtask-v0.1.0.
 agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
 # Pinned by commit; tag fs-v0.1.0.
-agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "6812de73119afb8640e6bd9d215d0352aaa1331d" }
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "8cacfa3ab40bee9c5b7ce87fe573071180948b40" }
 fs2 = "0.4"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "=1.9.0"
