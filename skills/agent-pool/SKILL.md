@@ -1,53 +1,35 @@
 ---
 name: agent-pool
-description: Agent Pool keeps persistent groups of native agents, led by an external owner, collaborating through a shared journal and unanimous proposals toward one result. Use it when several agents must coordinate and agree, not for a single delegated job.
+description: Agent Pool runs a group of agents that work together toward one shared result, talk in a common chat and agree on decisions. Use it when one task needs several agents to coordinate, not for a single delegated job.
 ---
 
 # Agent Pool
 
-## What it is
+Agent Pool is a team room for agents. You start a group of agents with one goal;
+they share a common conversation, split the work, propose decisions and agree on
+them. You lead the group from outside.
 
-A resident service with local SQLite state that owns the state of persistent agent
-groups ("pools"). One external leader (the owner) can own several pools and never
-joins their rosters. Members are native agents; Run provides their execution and
-Bridge provides identity and message delivery, while Pool owns the group itself.
+## Why use it
 
-## What it lets an agent do
+- One result needs several agents that must stay in sync, for example parallel
+  implementers who share a design, or reviewers who must reach a joint verdict.
+- Agents need to see each other's findings instead of you relaying every message.
+- A decision should be accepted only when every member agrees.
 
-- Create, inspect, update and explicitly close a pool; list the pools one is
-  authorized to see.
-- Invite, start (singly or as a batch), onboard and confirm members, including
-  attaching already running workers; change assignments, remove or safely
-  replace an exact member incarnation.
-- Collaborate: members broadcast to a shared journal, message a peer directly or
-  contact the owner explicitly.
-- Reach agreement: freeze acceptance criteria and roster in a proposal and record
-  unanimous votes, so "done" is a recorded decision rather than an impression.
-- Read pool state in sections (overview, members, history, proposal, votes,
-  criteria, content, deliveries) and release retained Run history after closure.
+## What you get
 
-## Problems it solves
+- Start a group, add or replace members, close it when done.
+- Post to the whole group or to one member.
+- See the shared history and each proposal with its votes.
+- A completion record when the group reaches its result.
 
-- Work that needs several roles over time keeps a durable roster, journal and
-  decision record instead of ad hoc chat.
-- Mutations are idempotent and revision-checked, so a lost reply is recovered by
-  repeating the same request rather than creating duplicates.
-- Removed members lose read and act access; replacement refuses uncertain states
-  rather than guessing.
+## When not to use it
 
-## Boundaries
+- Independent tasks that do not need to talk to each other: use Agent Run
+  (a batch runs them in parallel).
+- Sending one message to an existing session: use Agent Bridge.
 
-- Pool does not run agents itself: individual execution is Agent Run, message
-  delivery and identity are Agent Bridge. A single delegated job needs only Run.
-- Removing a member does not stop its execution process.
-- Admission receipts do not prove completion; closure does not prove execution
-  finished.
-- Legacy Run pools are separate and are not migrated into Pool.
-- Humans watch pools read-only in Agent Hub; accepted decisions and completion
-  records can be archived by Agent Memory.
+## Start here
 
-## How to reach it
-
-MCP server `agent-pool` (`agent-pool mcp` in the native host's MCP configuration,
-so caller identity is preserved) next to the resident `agent-pool serve`. Live
-details live in the MCP tool descriptions and responses, plus agent-memory notes.
+Read the Agent Pool tool descriptions; they say which profiles may lead or join.
+Give the group one clear goal and the acceptance check in the start request.
