@@ -1,7 +1,9 @@
 //! Explicit release operations. Local preparation never commits, tags or pushes.
+//! Repository, CHANGELOG heading and version-line helpers come from `agent-mcp-xtask`.
 use crate::{Project, Result, capture, helper, json, run, text};
+use agent_mcp_delivery::{Manifest, verify};
+use agent_mcp_xtask::{bump_workspace_version, repo_valid, unreleased_heading};
 use clap::Subcommand;
-use family_delivery::{Manifest, verify};
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,6 +15,14 @@ const MAC_TARGET: &str = "aarch64-apple-darwin";
 const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 const LOCAL_MANIFEST: &str = "release-manifest.json";
 const LINUX_MANIFEST: &str = "release-manifest-x86_64-unknown-linux-gnu.json";
+
+/// The product's state schema ceiling for verifying and validating manifests.
+fn state_schema() -> Result<u32> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("missing project root")?;
+    crate::current_state_schema(root)
+}
 
 #[derive(Subcommand)]
 pub enum Release {
@@ -127,8 +137,8 @@ fn verify_linux_acceptance(
     if !lower_sha(binary_sha) || !lower_sha(manifest_sha) {
         return Err("Linux native acceptance digest missing or invalid".into());
     }
-    let (size, actual_binary) = family_delivery::digest(&directory.join(&manifest.binary))?;
-    let (_, actual_manifest) = family_delivery::digest(&directory.join(LOCAL_MANIFEST))?;
+    let (size, actual_binary) = agent_mcp_delivery::digest(&directory.join(&manifest.binary))?;
+    let (_, actual_manifest) = agent_mcp_delivery::digest(&directory.join(LOCAL_MANIFEST))?;
     if size != manifest.size
         || actual_binary != manifest.sha256
         || actual_binary != binary_sha
@@ -209,7 +219,7 @@ fn asset_checksums(
 ) -> Result<String> {
     let mut sums = String::new();
     for (name, file) in assets {
-        let digest = family_delivery::digest(file)?.1;
+        let digest = agent_mcp_delivery::digest(file)?.1;
         if (*name == primary.binary && digest != primary.sha256)
             || linux.is_some_and(|manifest| *name == manifest.binary && digest != manifest.sha256)
         {
@@ -304,10 +314,10 @@ fn complete_draft(
             remote_name,
         ])?;
         localize_manifest(&verify_dir, remote_name)?;
-        if verify(&verify_dir)? != *manifest
-            || family_delivery::digest(&verify_dir.join(LOCAL_MANIFEST))?.1
+        if verify(&verify_dir, state_schema()?)? != *manifest
+            || agent_mcp_delivery::digest(&verify_dir.join(LOCAL_MANIFEST))?.1
                 != prepared_checksum(prepared.sums, remote_name)?
-            || family_delivery::digest(&verify_dir.join(&manifest.binary))?.1
+            || agent_mcp_delivery::digest(&verify_dir.join(&manifest.binary))?.1
                 != prepared_checksum(prepared.sums, &manifest.binary)?
             || (manifest.target == primary.target
                 && !matches_pinned_bytes(
@@ -315,7 +325,7 @@ fn complete_draft(
                     prepared.primary_manifest,
                 )?)
             || (manifest.target == LINUX_TARGET
-                && family_delivery::digest(&verify_dir.join(LOCAL_MANIFEST))?.1
+                && agent_mcp_delivery::digest(&verify_dir.join(LOCAL_MANIFEST))?.1
                     != prepared
                         .linux_manifest_sha
                         .ok_or("Linux native manifest digest missing")?)
@@ -338,7 +348,7 @@ fn complete_draft(
         "--pattern",
         "SHA256SUMS",
     ])?;
-    if family_delivery::digest(&bootstrap_dir.join("install.sh"))?.1
+    if agent_mcp_delivery::digest(&bootstrap_dir.join("install.sh"))?.1
         != prepared_checksum(prepared.sums, "install.sh")?
         || !matches_pinned_bytes(&bootstrap_dir.join("install.sh"), prepared.installer)?
         || !matches_pinned_bytes(&bootstrap_dir.join("SHA256SUMS"), prepared.sums.as_bytes())?
@@ -352,48 +362,6 @@ fn complete_draft(
     gh(&args)
 }
 
-fn repo_valid(repo: &str) -> bool {
-    let parts: Vec<_> = repo.split('/').collect();
-    parts.len() == 2
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.len() <= 100
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-}
-/// Accept both `## Unreleased` and the bracketed Keep-a-Changelog heading form.
-fn unreleased_heading(changelog: &str) -> Result<&'static str> {
-    ["## Unreleased", "## [Unreleased]"]
-        .into_iter()
-        .find(|h| changelog.matches(h).count() == 1)
-        .ok_or("expected exactly one Unreleased section".into())
-}
-/// Replace the `version` key of `[workspace.package]` in place, preserving key
-/// order, inline tables and comments; None when that exact line is absent.
-fn bump_workspace_version(source: &str, from: &str, to: &str) -> Option<String> {
-    let mut in_package = false;
-    let mut bumped = false;
-    let mut out = source
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with('[') {
-                in_package = line.trim() == "[workspace.package]";
-            }
-            if in_package && !bumped && line.trim() == format!("version = \"{from}\"") {
-                bumped = true;
-                format!("version = \"{to}\"")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if source.ends_with('\n') {
-        out.push('\n');
-    }
-    bumped.then_some(out)
-}
 fn prepare(project: &Project, version: &str, apply: bool) -> Result<()> {
     let old = semver::Version::parse(&project.version)?;
     let new = semver::Version::parse(version)?;
@@ -504,12 +472,12 @@ fn publish(
     linux_only: bool,
 ) -> Result<()> {
     let directory = fs::canonicalize(directory)?;
-    let m = verify(&directory)?;
+    let m = verify(&directory, state_schema()?)?;
     let primary_manifest = manifest_bytes(&directory, &m)?;
     let linux = linux_directory
         .map(|path| -> Result<_> {
             let path = fs::canonicalize(path)?;
-            let manifest = verify(&path)?;
+            let manifest = verify(&path, state_schema()?)?;
             Ok((path, manifest))
         })
         .transpose()?;
@@ -612,7 +580,7 @@ fn publish(
         600,
     )?;
     let protocol = protocol_executable(&test_output, &project.root.join("tests/it/main.rs"))?;
-    let protocol_digest = family_delivery::digest(&protocol)?;
+    let protocol_digest = agent_mcp_delivery::digest(&protocol)?;
     if !helper(&project.root, "cargo")
         .args(["deny", "--locked", "check"])
         .status()?
@@ -621,7 +589,7 @@ fn publish(
         return Err("supply-chain check failed".into());
     }
     if !exact_checkout(&project.root, &m.source_commit)?
-        || verify(&directory)? != m
+        || verify(&directory, state_schema()?)? != m
         || manifest_bytes(&directory, &m)? != primary_manifest
     {
         return Err("source or primary payload changed before acceptance".into());
@@ -640,9 +608,9 @@ fn publish(
     if !incomplete.is_empty() {
         return Err("unimplemented tools block release".into());
     }
-    if family_delivery::digest(&protocol)? != protocol_digest
+    if agent_mcp_delivery::digest(&protocol)? != protocol_digest
         || !exact_checkout(&project.root, &m.source_commit)?
-        || verify(&directory)? != m
+        || verify(&directory, state_schema()?)? != m
     {
         return Err("acceptance inputs changed before protocol test".into());
     }
@@ -666,18 +634,20 @@ fn publish(
     {
         return Err("shipped-binary acceptance failed".into());
     }
-    if family_delivery::digest(&protocol)? != protocol_digest
+    if agent_mcp_delivery::digest(&protocol)? != protocol_digest
         || !exact_checkout(&project.root, &m.source_commit)?
     {
         return Err("source or protocol test changed during acceptance".into());
     }
-    if verify(&directory)? != m || manifest_bytes(&directory, &m)? != primary_manifest {
+    if verify(&directory, state_schema()?)? != m
+        || manifest_bytes(&directory, &m)? != primary_manifest
+    {
         return Err("payload changed after acceptance".into());
     }
     // Linux acceptance runs natively in a required CI job, which uploads this
     // same immutable bundle. This trusts CI; it is not cryptographic provenance.
     if let Some((directory, manifest)) = linux_payload
-        && verify(directory)? != *manifest
+        && verify(directory, state_schema()?)? != *manifest
     {
         return Err("Linux payload changed after acceptance".into());
     }
@@ -712,7 +682,7 @@ fn publish(
     let manifest = stage.join(primary_manifest_name);
     write_new(&manifest, &primary_manifest)?;
     if linux_only
-        && family_delivery::digest(&manifest)?.1
+        && agent_mcp_delivery::digest(&manifest)?.1
             != linux_acceptance
                 .as_ref()
                 .ok_or("Linux native acceptance digest missing")?
@@ -734,7 +704,7 @@ fn publish(
     {
         stage_manifest(dir, manifest, staged_manifest)?;
         if let Some((_, accepted_manifest_sha)) = &linux_acceptance
-            && family_delivery::digest(staged_manifest)?.1 != *accepted_manifest_sha
+            && agent_mcp_delivery::digest(staged_manifest)?.1 != *accepted_manifest_sha
         {
             return Err("Linux manifest differs from native acceptance".into());
         }
@@ -856,7 +826,7 @@ fn wait(
             remaining()?,
         )?;
         let m: Manifest = serde_json::from_slice(&bytes)?;
-        m.validate()?;
+        m.validate(state_schema()?)?;
         if m.source_commit != commit || format!("v{}", m.version) != tag || m.target != target {
             return Err("release manifest identity mismatch".into());
         }
@@ -948,7 +918,7 @@ fn wait(
             remaining()?,
         )?;
         localize_manifest(&dir, remote_manifest)?;
-        if verify(&dir)? != m || fs::read(dir.join(LOCAL_MANIFEST))? != bytes {
+        if verify(&dir, state_schema()?)? != m || fs::read(dir.join(LOCAL_MANIFEST))? != bytes {
             return Err("downloaded bytes differ from observed manifest".into());
         }
         let event = json!({"schema_version":1,"status":"published","repo":repo,"tag":tag,"commit":commit,"run_id":run_id,"run_attempt":m.run_attempt,"verified_assets":[m.binary,remote_manifest],"artifact_integrity":"verified","provenance_verification":"not_performed","installed":false,"agent_awakened":false});
@@ -1017,8 +987,9 @@ mod tests {
     fn reconciles_only_matching_release_bundles() {
         let mac = manifest(MAC_TARGET);
         let linux = manifest(LINUX_TARGET);
-        mac.validate().unwrap();
-        linux.validate().unwrap();
+        let schema = state_schema().unwrap();
+        mac.validate(schema).unwrap();
+        linux.validate(schema).unwrap();
         assert!(reconcile_bundles(&mac, Some(&linux), true).is_ok());
         assert!(reconcile_bundles(&mac, None, false).is_ok());
         assert!(reconcile_bundles(&mac, None, true).is_err());
@@ -1098,7 +1069,7 @@ mod tests {
         let mac = manifest(MAC_TARGET);
         let linux = manifest(LINUX_TARGET);
         assert!(reconcile_bundles(&mac, Some(&linux), true).is_ok());
-        assert!(require_state_schema(&mac, family_delivery::CURRENT_STATE_SCHEMA).is_err());
+        assert!(require_state_schema(&mac, state_schema().unwrap()).is_err());
         assert!(require_state_schema(&mac, mac.state_schema).is_ok());
     }
 
@@ -1118,10 +1089,10 @@ mod tests {
         let mut linux = manifest(LINUX_TARGET);
         let binary = directory.join(&linux.binary);
         fs::write(&binary, b"synthetic linux executable").unwrap();
-        (linux.size, linux.sha256) = family_delivery::digest(&binary).unwrap();
+        (linux.size, linux.sha256) = agent_mcp_delivery::digest(&binary).unwrap();
         let manifest_path = directory.join(LOCAL_MANIFEST);
         fs::write(&manifest_path, serde_json::to_vec_pretty(&linux).unwrap()).unwrap();
-        let manifest_sha = family_delivery::digest(&manifest_path).unwrap().1;
+        let manifest_sha = agent_mcp_delivery::digest(&manifest_path).unwrap().1;
         assert!(verify_linux_acceptance(directory, &linux, &linux.sha256, &manifest_sha).is_ok());
         assert!(verify_linux_acceptance(directory, &linux, "", &manifest_sha).is_err());
         assert!(
@@ -1134,7 +1105,7 @@ mod tests {
         bytes.push(b' ');
         fs::write(&manifest_path, bytes).unwrap();
         assert!(
-            verify(directory).is_ok(),
+            verify(directory, state_schema().unwrap()).is_ok(),
             "whitespace preserves manifest semantics"
         );
         assert!(verify_linux_acceptance(directory, &linux, &linux.sha256, &manifest_sha).is_err());
@@ -1278,8 +1249,8 @@ mod tests {
         let linux_binary = source.join(&linux.binary);
         fs::write(&mac_binary, b"mac executable").unwrap();
         fs::write(&linux_binary, b"linux executable").unwrap();
-        (mac.size, mac.sha256) = family_delivery::digest(&mac_binary).unwrap();
-        (linux.size, linux.sha256) = family_delivery::digest(&linux_binary).unwrap();
+        (mac.size, mac.sha256) = agent_mcp_delivery::digest(&mac_binary).unwrap();
+        (linux.size, linux.sha256) = agent_mcp_delivery::digest(&linux_binary).unwrap();
         let mac_manifest = stage.join(LOCAL_MANIFEST);
         let linux_manifest = stage.join(LINUX_MANIFEST);
         let installer = stage.join("install.sh");
@@ -1289,7 +1260,7 @@ mod tests {
         fs::write(&installer, b"installer").unwrap();
         let pinned_mac = fs::read(&mac_manifest).unwrap();
         let pinned_linux_bytes = fs::read(&linux_manifest).unwrap();
-        let pinned_linux = family_delivery::digest(&linux_manifest).unwrap().1;
+        let pinned_linux = agent_mcp_delivery::digest(&linux_manifest).unwrap().1;
         let pinned_installer = fs::read(&installer).unwrap();
         if let Some(name) = mutate_before_sums {
             let path = match name {
@@ -1322,7 +1293,7 @@ mod tests {
         let sums = asset_checksums(&assets, primary, extra_linux).unwrap();
         assert_eq!(sums.lines().count(), assets.len());
         for (name, path) in &assets {
-            let expected = format!("{}  {name}", family_delivery::digest(path).unwrap().1);
+            let expected = format!("{}  {name}", agent_mcp_delivery::digest(path).unwrap().1);
             assert!(sums.lines().any(|line| line == expected));
         }
         let mut wrong_digest = linux.clone();
@@ -1560,43 +1531,5 @@ mod tests {
         assert!(
             matches!(linux_wait.release, Release::Wait { target, .. } if target == LINUX_TARGET)
         );
-    }
-
-    #[test]
-    fn repository_scope() {
-        assert!(repo_valid("DKotsyuba/agent-example"));
-        for r in ["x", "x/y/z", "x/y?token=a", "/x", "https://github.com/x/y"] {
-            assert!(!repo_valid(r));
-        }
-    }
-    #[test]
-    fn unreleased_heading_forms() {
-        assert_eq!(
-            unreleased_heading("# C\n\n## Unreleased\n\n### Added\n- x\n").unwrap(),
-            "## Unreleased"
-        );
-        assert_eq!(
-            unreleased_heading("# C\n\n## [Unreleased]\n\n### Added\n- x\n").unwrap(),
-            "## [Unreleased]"
-        );
-        assert!(unreleased_heading("# C\nno headings\n").is_err());
-    }
-    #[test]
-    fn version_bump_changes_exactly_one_line() {
-        let source = "# top comment\n[workspace]\nmembers = [\"xtask\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nclap = { version = \"4.5\", features = [\"derive\"] }\n";
-        let bumped = bump_workspace_version(source, "0.1.0", "0.1.1").unwrap();
-        assert_eq!(
-            bumped
-                .lines()
-                .zip(source.lines())
-                .filter(|(a, b)| a != b)
-                .count(),
-            1
-        );
-        assert_eq!(
-            bumped,
-            source.replacen("version = \"0.1.0\"", "version = \"0.1.1\"", 1)
-        );
-        assert!(bump_workspace_version(source, "9.9.9", "1.0.0").is_none());
     }
 }

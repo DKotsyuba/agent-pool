@@ -55,6 +55,9 @@ fn sync_directory(directory: &Path) -> Result<(), Fault> {
 }
 
 /// Requires a real owner-only directory, never a symlink or shared location.
+/// Kept local rather than the shared `agent-mcp-fs` directory policy, like
+/// `config::private_parent`: the owner is the configured `uid`, special mode bits are
+/// ignored and trusted symlinked ancestors above the database directory stay accepted.
 fn private_directory(directory: &Path, uid: u32) -> Result<fs::Metadata, Fault> {
     let metadata = fs::symlink_metadata(directory).map_err(|_| Fault::Unavailable)?;
     if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o777 != 0o700
@@ -153,6 +156,10 @@ impl KeyStore {
             let _ = fs::remove_file(&staged);
             return Err(Fault::Unavailable);
         }
+        // Publication stays local rather than the shared exclusive-rename write: the
+        // `<reference>.tmp` staging name is what the startup sweep recognises, the owner is
+        // the configured `uid`, and an unsupported state filesystem must still fail as it
+        // does today instead of depending on `RENAME_NOREPLACE`.
         // A hard link refuses an existing target, unlike rename.
         let linked = fs::hard_link(&staged, &target);
         let removed = fs::remove_file(&staged);

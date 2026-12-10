@@ -131,6 +131,39 @@ Keep the bundle and its files, the installation and launcher directories, and
 their ancestors trusted and not writable by other users throughout installation.
 A missing lock in an existing installation or an interrupted first installation
 is refused; recovery must first establish that no old installer still holds it.
+
+Delivery is the shared library `agent-mcp-delivery` (github.com/DKotsyuba/agent-mcp-libs,
+pinned by commit). `self-install` and `releases use` accept only a bundle for this product
+and the running binary's target (macOS arm64 or Linux x86_64), honor the process umask for
+new executables and never recreate a missing lock on their own. Delivery checks are
+consumer-owned: `cargo xtask test delivery` runs `tests/delivery.rs`.
+
+### Existing installation: preflight and recovery
+
+An installation made by an earlier agent-pool keeps its layout, launcher text and
+retained releases, and continues to upgrade and roll back. The shared library is
+stricter about drift in `<home>/standalone/` and refuses instead of continuing. Run
+delivery as the installation owner and stop other installers first.
+
+- **`existing installation lock missing`**: `standalone/install.lock` was removed
+  while releases remain. Confirm no installer still holds the old lock inode, then
+  create a regular `0600` file at that path and retry. Keep the lock in place while
+  the installation is in use.
+- **`existing installation is missing current`**: the `current` symlink is gone but
+  releases exist. Rollback and upgrade are blocked because on-disk state may already
+  be newer. Restore `current` as a relative link to the trusted last active release
+  (`ln -sfn releases/VERSION standalone/current`) from deployment and state records,
+  then retry.
+- **`retained executable lacks owner read or execute permission`**: after verifying
+  the retained binary against a trusted manifest, restore its owner read and execute
+  bits and retry.
+- **`release predates the state schema already in use`**: as before, a release with
+  an older state schema than the active one cannot be activated over existing state.
+- An interrupted install can leave uniquely named temporary directories under
+  `standalone/` or the bin directory. Inspect them once installers are stopped, then
+  remove them. A launcher in the bin directory is replaced only when it carries the
+  `# agent-pool managed launcher v1` marker; if replacing it fails, the previous
+  launcher is restored.
 The installer verifies both binary and manifest hashes before execution, using
 `shasum` on macOS or `sha256sum` on Linux. Hashes are not signatures; it trusts
 the selected GitHub origin. CI defines native source checks for both candidates.
@@ -175,6 +208,7 @@ and retrieve legacy completions. The resident UID cannot use owner ingress.
 | `pool_get` | Read the goal, current roster, admission/join/process states, votes and result status. Select `history` for journal pages. |
 | `pool_post`, `pool_send_member` | Broadcast or send to one exact current seat. Owner posts always wake every seat. |
 | `pool_replace` | Retire a seat and launch a fresh seat at the expected pool revision. Returns the prior Run ID when there was an admission. |
+| `pool_add_members` | Add fresh seats to an open chat at the expected revision. Uses the same ordered `{assignment, spec}` entries as `pool_start`, within the 20-seat pool limit. |
 | `pool_close` | Close the chat and revoke seat authority. Use Run for cancellation. |
 | `pool_completion_get` | Read the agreed result by pool ID. For historical managed records, select `section=content` and page with `after`. |
 
@@ -191,9 +225,11 @@ section=criteria` and send one check per exact criterion ID for ready. Each
 check has `criterion_id`, `status` (`met` or `unmet`), and `evidence`.
 
 Run supplies member identity through its ordinary worker MCP. Choose each worker's
-wakeable profile such as `implement` or `review`. Pool refuses `research` for both
-start and replacement because it cannot receive pool chat notices. The owner
-`pool_get` overview includes up to five recently retired seats and reports
+wakeable profile such as `implement` or `review`. Pool refuses `research` for
+start, replacement and addition because it cannot receive pool chat notices.
+An added seat appears in the roster right away and confirms membership with
+`pool_join` after admission. The open vote keeps its existing electorate.
+The owner `pool_get` overview includes up to five recently retired seats and reports
 the latest notice status and earlier failure count per seat. It flags current
 seats with messages held by Bridge for over ten minutes. Use `section=members`
 to page through all current and retired chat seats. For each continuation, pass the previous page’s `next` as

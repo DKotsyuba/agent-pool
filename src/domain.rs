@@ -57,6 +57,10 @@ pub enum Fault {
     VoteChecksUnsupported,
     /// A chat vote needs nonempty evidence within its byte limit.
     VoteEvidence,
+    /// The chat caller joined after the current vote's electorate was frozen.
+    NotInElectorate,
+    /// The added chat seat missed the deadline for confirming its membership.
+    JoinDeadlineElapsed,
     /// The research profile cannot receive Bridge chat notices.
     ChatResearchProfile,
     /// Fresh trusted native identity could not be established.

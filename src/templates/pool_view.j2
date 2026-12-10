@@ -29,7 +29,8 @@ Run rejected the advertised release parameters. Check the Run API and request po
 Body: {{ event.body|quote }}
 {% endfor %}
 {% if pool.proposal %}Proposal {{ pool.proposal.proposal_id }} state={{ pool.proposal.state }} roster_key={{ pool.proposal.roster_key }}
-{% if section == 'proposal' %}Result: {{ pool.proposal.result|quote }}
+{% if section == 'proposal' %}{% if not_in_electorate is defined and not_in_electorate %}Your seat is outside this proposal's frozen electorate. Wait for the next proposal to vote.
+{% endif %}Result: {{ pool.proposal.result|quote }}
 Criteria: {{ pool.proposal.criteria|quote }}
 {% if pool.proposal.snapshot_bytes is defined %}Snapshot length={{ pool.proposal.snapshot_bytes }} bytes; read pool_get section=content field=snapshot.
 {% endif %}

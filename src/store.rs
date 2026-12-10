@@ -1586,6 +1586,9 @@ PRAGMA user_version=5;")?;
         if version < 24 {
             chat::migrate_stalls(&db)?;
         }
+        if version < 25 {
+            chat::migrate_add_deadlines(&db)?;
+        }
         if version < crate::completion::SCHEMA_VERSION {
             db.execute_batch("COMMIT;")?;
         }
@@ -2135,8 +2138,11 @@ PRAGMA user_version=5;")?;
             let value: serde_json::Value = decode(&s)?;
             if notice.is_none() || !chat::is_notice(&tx, effect_id)? {
                 let mut expected = params.clone();
-                // Expiry belongs to the first freeze. All other legacy fields
-                // must still match before the caller handles a producer change.
+                // Expiry and pre-upgrade message mode belong to the first freeze.
+                // The rest of the intent must still match.
+                if notice.is_some() && value["mode"] == "message" && expected["mode"] == "auto" {
+                    expected["mode"] = value["mode"].clone();
+                }
                 if notice.is_some()
                     && !urgent
                     && let Some(expiry) = value["expires_at_ms"].as_i64().filter(|ms| *ms > 0)
@@ -3330,6 +3336,17 @@ fn execute_authorized(
     if !p.closed && matches!(command, Command::ReleaseHistory(_)) {
         return Err(Fault::Conflict);
     }
+    if chat_actor.is_some()
+        && let Command::Vote(vote) = command
+        && let Some(proposal) = &p.proposal
+        && proposal.state == ProposalState::Open
+        && proposal.proposal_id == vote.proposal_id
+        && proposal.roster_key == vote.roster_key
+        && let Some(voter) = &caller
+        && !proposal.voters.contains(&voter.member.member_id)
+    {
+        return Err(Fault::NotInElectorate);
+    }
     if p.revision != c.expected_revision {
         return Err(Fault::Stale);
     }
@@ -3674,15 +3691,33 @@ fn execute_authorized(
             if chat_actor.is_none() {
                 b.actor = Some(actor.key.clone());
             }
+            let added = chat_actor.is_some() && chat::is_added_seat(db, pid, &b.member.member_id)?;
+            if added {
+                chat::check_add_join_deadline(db, pid, &b.member.member_id)?;
+            }
             b.member.state = MemberState::Active;
-            target = Some(b.member.member_id.clone());
             save_binding(db, b, true)?;
-            stale(&mut p);
-            (
-                "member_joined",
-                String::from("Member confirmed the current onboarding snapshot."),
-                true,
-            )
+            if added {
+                (
+                    "seat_joined",
+                    format!(
+                        "{} joined as {}: {} (seat {}).",
+                        brief(&b.member.name, 80),
+                        brief(&b.member.role, 160),
+                        brief(&b.member.task, 180),
+                        b.member.member_id,
+                    ),
+                    true,
+                )
+            } else {
+                target = Some(b.member.member_id.clone());
+                stale(&mut p);
+                (
+                    "member_joined",
+                    String::from("Member confirmed the current onboarding snapshot."),
+                    true,
+                )
+            }
         }
         Command::Post(x) => (
             "message",
@@ -6215,7 +6250,7 @@ fn urgent_member_notice(event: &Event, member: &str) -> bool {
     let targeted = event.recipient.as_deref() == Some(member);
     match event.kind.as_str() {
         // The replacement caller passes only the retired seat to the notice queue.
-        "pool_closed" | "pool_completed" | "seat_replaced" => true,
+        "pool_closed" | "pool_completed" | "seat_replaced" | "seats_join_expired" => true,
         "assignment_changed" => targeted,
         "direct_message" => targeted && matches!(event.author, Author::Leader),
         _ => false,
@@ -7903,9 +7938,16 @@ mod tests {
             && matches!(&effect.work, Work::Deliver { text, .. } if text.contains("queued before removal"))
         ).unwrap();
         let params = crate::integrations::publication(legacy).unwrap();
+        assert_eq!(params.mode, bridge_sdk::bridge_protocol::Mode::Auto);
+        let mut old_params = params.clone();
+        old_params.mode = bridge_sdk::bridge_protocol::Mode::Message;
         let (_, frozen) = s
+            .freeze_notice_publication(&legacy.effect_id, "fixture", old_params, 121, false)
+            .unwrap();
+        let (_, replay) = s
             .freeze_notice_publication(&legacy.effect_id, "fixture", params, 121, false)
             .unwrap();
+        assert_eq!(frozen, replay);
         assert_eq!(frozen["event_id"], legacy.effect_id);
         assert!(frozen["expires_at_ms"].is_u64());
         assert_eq!(

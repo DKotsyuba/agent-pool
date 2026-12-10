@@ -54,8 +54,8 @@ mod runtime;
 mod service_catalog;
 mod store;
 mod tools;
+use agent_mcp_presentation::Renderer;
 use clap::{Parser, Subcommand};
-use mcp_presentation::Renderer;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::*,
@@ -178,7 +178,11 @@ enum Commands {
 #[derive(Subcommand)]
 enum ContractCommand {
     /// Print the authoritative embedded tool registry.
-    Export,
+    Export {
+        /// Select the ordinary chat owner catalog.
+        #[arg(long)]
+        owner: bool,
+    },
     /// Print currently incomplete tool names.
     Readiness,
 }
@@ -283,7 +287,7 @@ impl ServerHandler for Handler {
         if self.owner.is_some() {
             return ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
                 .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-                .with_instructions("Use pool_start for ordinary Run agents working toward one shared result. Any authorized owner can inspect and manage chats. Repeat uncertain mutations with the identical request_key and intent.");
+                .with_instructions("Use pool_start for ordinary Run agents working toward one shared result and pool_add_members to add fresh seats. Any authorized owner can inspect and manage chats. Repeat uncertain mutations with the identical request_key and intent.");
         }
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
@@ -395,8 +399,24 @@ fn print_json(value: impl serde::Serialize) -> ExitCode {
         }
     }
 }
+/// The product's current on-disk state schema, the ceiling passed to every
+/// delivery operation. It is the store's schema version; keep them in lockstep.
+pub const CURRENT_STATE_SCHEMA: u32 = completion::SCHEMA_VERSION as u32;
+
+/// Installation policy: this product, the running binary's target, executables
+/// that honor the process umask and no automatic recovery of a missing lock.
+fn delivery_options() -> agent_mcp_delivery::Result<agent_mcp_delivery::InstallOptions<'static>> {
+    Ok(agent_mcp_delivery::InstallOptions {
+        product: env!("CARGO_PKG_NAME"),
+        target: installation_target()?,
+        current_state_schema: CURRENT_STATE_SCHEMA,
+        respect_executable_umask: true,
+        recreate_missing_lock: false,
+    })
+}
+
 /// Selects only a supported target for local installation and retained-version activation.
-fn installation_target() -> family_delivery::Result<&'static str> {
+fn installation_target() -> agent_mcp_delivery::Result<&'static str> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Ok("aarch64-apple-darwin")
     } else if cfg!(all(
@@ -464,9 +484,9 @@ async fn main() -> ExitCode {
             bundle,
             home,
             bin_dir,
-        } => match installation_target().and_then(|target| {
-            family_delivery::install(&bundle, &home, &bin_dir, env!("CARGO_PKG_NAME"), target)
-        }) {
+        } => match delivery_options()
+            .and_then(|options| agent_mcp_delivery::install(&bundle, &home, &bin_dir, options))
+        {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("install: {e}");
@@ -480,9 +500,9 @@ async fn main() -> ExitCode {
                     home,
                     bin_dir,
                 },
-        } => match installation_target().and_then(|target| {
-            family_delivery::use_version(&home, &bin_dir, &version, env!("CARGO_PKG_NAME"), target)
-        }) {
+        } => match delivery_options()
+            .and_then(|options| agent_mcp_delivery::use_version(&home, &bin_dir, &version, options))
+        {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("activate: {e}");
@@ -536,7 +556,10 @@ async fn main() -> ExitCode {
             }
         }
         Commands::Contract {
-            command: ContractCommand::Export,
+            command: ContractCommand::Export { owner: true },
+        } => print_json(chat::owner_tools()),
+        Commands::Contract {
+            command: ContractCommand::Export { owner: false },
         } => match Handler::new(None) {
             Ok(h) => print_json(h.catalog),
             Err(e) => {

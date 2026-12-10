@@ -3,7 +3,7 @@ use crate::{
     domain::{Fault, Reply},
     response::Templates,
 };
-use mcp_presentation::Renderer;
+use agent_mcp_presentation::Renderer;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -133,6 +133,17 @@ pub(crate) fn chat_definitions(names: &[&str], member: bool) -> Vec<Value> {
                 tool["inputSchema"]["properties"] = json!({"pool_id":string,"request_key":string,"expected_revision":{"type":"integer","minimum":1},"member_id":string,"member":seat});
                 tool["inputSchema"]["required"] = json!(["pool_id","request_key","expected_revision","member_id","member"]);
             }
+            "pool_add_members" => {
+                tool = self::tool(
+                    name,
+                    "Add fresh ordinary Run seats to an open chat at its current revision. Supply 1–20 ordered members within the 20-seat pool limit. Each Run profile supplies its role. Admission and onboarding each have a ten-minute deadline. Existing votes keep their electorate. Retry the same ordered intent with the same request_key. Read pool_get for admission and join status.",
+                    mutation(
+                        json!({"members":{"type":"array","minItems":1,"maxItems":crate::domain::MAX_MEMBERS,"items":seat}}),
+                        &["members"],
+                    ),
+                    false,
+                );
+            }
             "pool_completion_get" => {
                 tool = json!({"name":name,"description":"Read an immutable agreement or a historical managed completion page.","inputSchema":{
                   "type":"object","additionalProperties":false,"required":["pool_id"],"properties":{
@@ -141,7 +152,7 @@ pub(crate) fn chat_definitions(names: &[&str], member: bool) -> Vec<Value> {
             "pool_join" => tool["description"] = json!("Join your admitted seat at the current pool revision."),
             "pool_propose" => tool["description"] = json!("Open a proposal after every current seat joins. This records your ready vote at the same revision and requests votes from peers. You may change your vote while the proposal is open. A sole seat completes the pool immediately."),
             "pool_vote" => {
-                tool["description"] = json!("Vote on the exact proposal_id and roster_key. For free-text criteria, omit checks and provide evidence for ready or block. For structured acceptance, ready requires one check per exact ID from pool_get section=criteria. Status must be met or unmet. Block may omit checks and revoke must omit them.");
+                tool["description"] = json!("Vote on the exact proposal_id and roster_key. The proposal view tells you if your seat must wait for the next electorate. For free-text criteria, omit checks and provide evidence for ready or block. For structured acceptance, ready requires one check per exact ID from pool_get section=criteria. Status must be met or unmet. Block may omit checks and revoke must omit them.");
                 tool["inputSchema"]["properties"]["checks"]["items"]["properties"]["criterion_id"]["pattern"] = json!("^[A-Za-z0-9_.-]+$");
             }
             "pool_send_member" => tool["description"] = json!("Send to an exact current member ID or unique exact roster name in member_id. History is visible to the sender, recipient and authorized leaders. pool_send_member never reaches or wakes the leader. Use pool_notify_owner for leader-only questions or decisions."),
@@ -469,6 +480,8 @@ pub fn present(reply: Result<Reply, Fault>, templates: &Templates) -> CallToolRe
             Fault::VoteCriterion=>"Use unique checks[].criterion_id values from pool_get section=criteria (1–32 ASCII letters, digits, hyphens, underscores or dots). Ready requires every listed ID.",
             Fault::VoteChecksUnsupported=>"Omit checks or pass an empty array for free-text criteria or choice=revoke. For free-text ready or block, put your explanation in evidence.",
             Fault::VoteEvidence=>"evidence must be plain text within 2048 UTF-8 bytes and is required for free-text ready or block.",
+            Fault::NotInElectorate=>"Your seat is outside this proposal's frozen electorate. Wait for the next proposal.",
+            Fault::JoinDeadlineElapsed=>"Your seat did not join by the onboarding deadline. Ask the owner for a new seat.",
             Fault::ChatResearchProfile=>"The research profile cannot receive pool chat notices. Use review.",
             Fault::Internal=>"No success is confirmed. Inspect state before repeating the same intent.",
         }}),
