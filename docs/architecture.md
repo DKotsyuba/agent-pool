@@ -312,7 +312,7 @@ For live follow, resume separately from the highest event ID initially observed.
 
 ## Qualification and deployment
 
-Qualification is `verified` for `x86_64-unknown-linux-gnu` on the host `dobi` only
+Qualification is `verified` for `x86_64-unknown-linux-gnu` on one qualified host only
 (see the 0.1.0 changelog for the evidence); `aarch64-apple-darwin` remains a
 candidate target without qualification. Managed attempt binding requires Run, Pool,
 the Bridge worker and the agents to run under one UID; multi-UID is not supported.
@@ -422,7 +422,7 @@ allowed_uids = [1000]  # 1 to 32 peer UIDs; nothing else is admitted
 
 The immediate directory must already exist, be owned by `expected_uid` or root,
 deny group and other write and deny other access (for example 0750
-`agent-mcp:agent-run`). Pool never creates or changes it. At start the resident
+`service-user:run-group`). Pool never creates or changes it. At start the resident
 refuses a live socket or a non-socket entry at the path (`conflict`), removes a
 stale socket owned by `expected_uid` only after connection refusal, binds, sets
 the group and mode, and verifies owner, group, mode, inode and directory identity
@@ -550,7 +550,7 @@ roll back its revision, so this is not anti-rollback or a cross-service snapshot
 
 ### Formal completion ledger (P3-C) and completion_record_v1
 
-Owner decisions C1–C4 are final: settlement is automatic in the resident (no
+Settlement is automatic in the resident (no
 owner-finalize operation), the owner notice does not gate completion, completion
 is final, and each saga has its own protected Ed25519 release key. Automatic
 settlement is enabled only when both `run_socket` and the managed consensus
@@ -735,7 +735,7 @@ Claude uses the raw `mcp__{server}__{command_name}`; Codex uses
 or that makes any Codex tool name longer than 128 bytes, because Codex would
 trim it or substitute a hash. Bridge verifies the same mapping and Pool checks
 the same association. Installed provider hook behavior remains subject to
-separate dobi qualification.
+separate native qualification.
 
 For a managed call the frontend prepares the original B1 context. The resident
 persists the pinned routes and original key, then asks Run for rootless ingress
