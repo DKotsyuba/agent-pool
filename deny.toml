@@ -25,7 +25,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The shared Bridge SDK is pinned to an exact reviewed commit in Cargo.toml/Cargo.lock.
 allow-git = [
     "https://github.com/DKotsyuba/agent-bridge",
-    # Shared display-name, presentation and delivery crates, pinned by rev
-    # (tags names-v0.1.0, presentation-v0.1.0, delivery-v0.1.0) in Cargo.toml/Cargo.lock.
+    # Shared display-name, presentation, delivery, fs and xtask crates, pinned
+    # by rev in Cargo.toml/Cargo.lock (stack rule: rev, never tag).
     "https://github.com/DKotsyuba/agent-mcp-libs",
 ]

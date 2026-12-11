@@ -23,20 +23,20 @@ uuid = { version = "=1.26.1", features = ["v4"] }
 # Agent Bridge v0.9.0; pinned by rev for immutability.
 bridge-sdk = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "58851e06f64c9fe8e720b68ea4f1131cb847ce44" }
 sha2 = "0.10"
-# Shared display-name vocabulary for the whole agent-mcp stack; pinned by rev (tag names-v0.1.0).
-agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "e9363cfea62b7930267d64bd30245969fb9a88d7" }
-# Shared MCP text presentation; pinned by commit (stack rule: rev, never tag). Tag presentation-v0.1.0.
-agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
-# Shared single-binary packaging, verification, install and rollback; pinned by commit. Tag delivery-v0.1.0.
-agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
-# Pinned by commit; tag xtask-v0.1.0.
-agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
-# Pinned by commit; tag fs-v0.1.0.
-agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "8cacfa3ab40bee9c5b7ce87fe573071180948b40" }
+# Shared display-name vocabulary for the whole agent-mcp stack; pinned by commit (stack rule: rev, never tag).
+agent-mcp-names = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+# Shared MCP text presentation; pinned by commit.
+agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+# Shared single-binary packaging, verification, install and rollback; pinned by commit.
+agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+# Shared family gate helpers and the template upgrade plan; pinned by commit.
+agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+# Shared filesystem primitives; pinned by commit.
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
 fs2 = "0.4"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "=1.9.0"
-toml = "0.8"
+toml = "1.1"
 semver = "1"
 tempfile = "3"
 
