@@ -2777,14 +2777,16 @@ pub(crate) mod tests {
                 socket: "/fixture/attempt.sock".into(),
                 executable: "/fixture/run".into(),
                 sha256: "a".repeat(64),
-                run_store_id: binding.run_route.component_store_id.clone(),
-                run_route_id: binding.run_route.route_id.clone(),
                 pool_route_id: "pool-route".into(),
-                bridge_store_id: binding.bridge_route.component_store_id.clone(),
-                bridge_route_id: binding.bridge_route.route_id.clone(),
-                producer: "pool".into(),
                 enrollment_enabled: false,
                 managed_role: None,
+                route: crate::config::ManagedRunRoute {
+                    run_store_id: binding.run_route.component_store_id.clone(),
+                    run_route_id: binding.run_route.route_id.clone(),
+                    bridge_store_id: binding.bridge_route.component_store_id.clone(),
+                    bridge_route_id: binding.bridge_route.route_id.clone(),
+                    producer: "pool".into(),
+                },
             }),
         }
     }

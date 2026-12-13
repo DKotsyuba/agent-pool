@@ -197,23 +197,8 @@ async fn verify_managed_peer(stream: &UnixStream, uid: u32) -> Result<(), Fault>
                 Ok((executable, format!("{:x}", sha2::Sha256::digest(bytes))))
             })
             .clone()?;
-        let route = crate::managed_state::Route {
-            component_store_id: String::new(),
-            route_id: String::new(),
-            worker_uid: uid,
-        };
-        let peer = crate::managed_run::RunPeer {
-            socket: PathBuf::new(),
-            expected_uid: uid,
-            executable,
-            sha256,
-            route: route.clone(),
-            pool_route: route.clone(),
-            bridge_route: route,
-            producer: String::new(),
-            recovery_capabilities: Vec::new(),
-        };
-        crate::managed_run::verify_peer(pid, &peer).map_err(|_| Fault::Unauthorized)
+        crate::managed_run::verify_peer(pid, uid, &executable, &sha256)
+            .map_err(|_| Fault::Unauthorized)
     })
     .await
     .map_err(|_| Fault::Unavailable)?
@@ -2527,8 +2512,8 @@ async fn managed_session(
         return Err(Fault::Unavailable);
     }
     let route = crate::managed_state::Route {
-        component_store_id: transport.bridge_store_id.clone(),
-        route_id: transport.bridge_route_id.clone(),
+        component_store_id: transport.route.bridge_store_id.clone(),
+        route_id: transport.route.bridge_route_id.clone(),
         worker_uid: config.expected_uid,
     };
     let capture_config = config.clone();
@@ -3588,7 +3573,7 @@ pub async fn repin(config_path: &Path) -> Result<(i64, i64), Fault> {
 }
 
 /// Runs the resident until SIGINT/SIGTERM or a supervised worker failure.
-/// Admission closes first; accepted connections and the serial worker are then joined without detaching.
+/// Admission closes first, then the resident joins its connections and background work.
 pub async fn serve(config_path: &Path) -> Result<(), Fault> {
     let config_path = config_path.to_owned();
     let config = tokio::task::spawn_blocking(move || Config::load(&config_path))
@@ -3655,28 +3640,36 @@ pub async fn serve(config_path: &Path) -> Result<(), Fault> {
         .map_err(|_| Fault::Unavailable)?;
     let (stop, stopped) = watch::channel(false);
     let managed_activity = Arc::new(ManagedActivity::default());
-    let mut worker = tokio::spawn(work(
+    let mut workers = JoinSet::new();
+    workers.spawn(work(
         config.clone(),
         Arc::clone(&store),
         stopped.clone(),
         Arc::clone(&managed_activity),
     ));
+    if config.run_socket.is_some() {
+        workers.spawn(crate::chat::monitor_stalls(
+            config.clone(),
+            Arc::clone(&store),
+            stopped.clone(),
+        ));
+    }
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let waits = Arc::new(Semaphore::new(MAX_WAITERS));
     let mut connections = JoinSet::new();
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    let mut worker_finished = false;
     let result = loop {
         tokio::select! {
             biased;
             signal = &mut interrupt => break signal.map_err(|_| Fault::Unavailable),
             _ = terminate.recv() => break Ok(()),
-            result = &mut worker => {
-                worker_finished = true;
-                // Startup faults name their stage; this one came from the outbox worker.
-                eprintln!("resident: outbox worker ended");
-                break result.map_err(|_| Fault::Internal).and_then(|result| result);
+            result = workers.join_next() => {
+                eprintln!("resident: background worker ended");
+                break match result {
+                    Some(Ok(outcome)) => outcome,
+                    Some(Err(_)) | None => Err(Fault::Internal),
+                };
             }
             result = connections.join_next(), if !connections.is_empty() => {
                 if matches!(result, Some(Err(_))) { break Err(Fault::Internal); }
@@ -3729,8 +3722,8 @@ pub async fn serve(config_path: &Path) -> Result<(), Fault> {
             Ok(Ok(())) => (),
         }
     }
-    if !worker_finished {
-        match worker.await {
+    while let Some(outcome) = workers.join_next().await {
+        match outcome {
             Ok(Ok(())) => (),
             Ok(Err(error)) => final_result = Err(error),
             Err(_) => final_result = Err(Fault::Internal),
@@ -4762,7 +4755,6 @@ async fn work(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut observation_cursor = 0;
     let mut chat_cursor = String::new();
-    let mut stall_cursor = String::new();
     let mut recovery = crate::chat_recovery::Schedule::default();
     // P3 enrollment reconciliation: rotating cursor, backoff and a per-pass budget.
     let mut enrollment_schedule = enrollment_dispatch::Schedule::default();
@@ -4776,7 +4768,6 @@ async fn work(
             _ = interval.tick() => (),
         }
         crate::chat::reconcile(&config, &store, &mut chat_cursor).await?;
-        crate::chat::check_stall(&config, &store, &mut stall_cursor).await?;
         recover_managed(&config, &store, &stopped, &activity).await?;
         if config.managed_run_transport.is_some() {
             let pool_store = stored(&store, |store| store.managed_store_id()).await?;
@@ -9140,11 +9131,13 @@ mod tests {
             managed_run_reader: Some(crate::config::ManagedRunReader {
                 executable,
                 sha256,
-                bridge_store_id: "00000000-0000-4000-8000-000000000001".into(),
-                bridge_route_id: "bridge-route".into(),
-                producer: "pool".into(),
-                run_store_id: "store_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                run_route_id: "run-route".into(),
+                route: crate::config::ManagedRunRoute {
+                    bridge_store_id: "00000000-0000-4000-8000-000000000001".into(),
+                    bridge_route_id: "bridge-route".into(),
+                    producer: "pool".into(),
+                    run_store_id: "store_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    run_route_id: "run-route".into(),
+                },
             }),
             observer_socket: None,
             owner_ingress: None,
