@@ -11,12 +11,14 @@ its EOF never starts, stops or replaces the resident.
 - `domain.rs` defines strict flat commands, safe public views and private outbox work.
 - `store.rs` owns the single SQLite writer and synchronous transactions. A process
   lifetime file lock excludes a second writer. WAL, full synchronization, foreign
-  keys and schema version 18 are explicit. Future schema versions refuse to open.
-  Schema v1–v17 upgrades transactionally to v18 before use. Schema v17 adds the
-  private Run pin credential table. The v5 replacement
-  and stable-slot migration and v6 inventory revision fence remain in that upgrade.
-  v16 records every non-current incarnation as `removed`; every open then settles
-  closed pools' never-published deliveries (see "Closed pools").
+  keys and schema version 25 are explicit. Future schema versions refuse to open.
+  Schema v1–v24 upgrades transactionally to v25 before use. Schema v17 adds the
+  private Run pin credential table; v18–v25 add Pool Chat v1 metadata, durable
+  notice retry timing, starter UID owner binding, quota auto-resume tracking,
+  notice visibility/digests, stall detection and add-members deadlines. The v5
+  replacement and stable-slot migration and v6 inventory revision fence remain in
+  that upgrade. v16 records every non-current incarnation as `removed`; every open
+  then settles closed pools' never-published deliveries (see "Closed pools").
 - `runtime.rs` supervises bounded frontend connections, one serial effect worker
   and rotating observation batches. Blocking database work never spans provider I/O.
 - `integrations.rs` uses Bridge's public SDK and Run's public NDJSON JSON-RPC API.
@@ -314,7 +316,7 @@ For live follow, resume separately from the highest event ID initially observed.
 
 ## Qualification and deployment
 
-Qualification is `verified` for `x86_64-unknown-linux-gnu` on the host `dobi` only
+Qualification is `verified` for `x86_64-unknown-linux-gnu` on one qualified host only
 (see the 0.1.0 changelog for the evidence); `aarch64-apple-darwin` remains a
 candidate target without qualification. Managed attempt binding requires Run, Pool,
 the Bridge worker and the agents to run under one UID; multi-UID is not supported.
@@ -417,14 +419,14 @@ has no credential: the kernel-reported peer UID (`SO_PEERCRED`) must be in
 ```toml
 [observer_socket]
 path = "/run/agent-pool/observer.sock"
-gid = 986              # numeric group given to the socket; the resident must belong to it
+gid = 1000             # numeric group given to the socket; the resident must belong to it
 mode = 0o660           # optional; 0o660 (default) or 0o600
-allowed_uids = [1000]  # 1 to 32 peer UIDs; nothing else is admitted
+allowed_uids = [1001]  # 1 to 32 peer UIDs; nothing else is admitted
 ```
 
 The immediate directory must already exist, be owned by `expected_uid` or root,
 deny group and other write and deny other access (for example 0750
-`agent-mcp:agent-run`). Pool never creates or changes it. At start the resident
+`service-user:run-group`). Pool never creates or changes it. At start the resident
 refuses a live socket or a non-socket entry at the path (`conflict`), removes a
 stale socket owned by `expected_uid` only after connection refusal, binds, sets
 the group and mode, and verifies owner, group, mode, inode and directory identity
@@ -469,7 +471,7 @@ responses omit `pin_recovery`. The authenticated owner observer and owner
 `pool_get` show those inputs when the original public admission can be verified.
 
 A client may speak this NDJSON protocol directly, or run
-`agent-pool observe --socket /run/agent-pool/observer.sock --server-uid 1003`,
+`agent-pool observe --socket /run/agent-pool/observer.sock --server-uid <resident-uid>`,
 which reads the request from stdin and writes one envelope line like
 `observe --config`, without any config or credential. `--socket` requires
 `--server-uid` and excludes `--config`. Before writing, the client applies the
@@ -552,7 +554,7 @@ roll back its revision, so this is not anti-rollback or a cross-service snapshot
 
 ### Formal completion ledger (P3-C) and completion_record_v1
 
-Owner decisions C1–C4 are final: settlement is automatic in the resident (no
+Settlement is automatic in the resident (no
 owner-finalize operation), the owner notice does not gate completion, completion
 is final, and each saga has its own protected Ed25519 release key. Automatic
 settlement is enabled only when both `run_socket` and the managed consensus
@@ -632,7 +634,7 @@ temporary files inside the store's own directory while preserving keys of all
 unreleased sagas. Ed25519 signing keys and transient seeds are zeroized on drop. The
 record preserves Run's exact status timestamp text.
 
-C3: once a record exists, update, add, start, batch, replace, cancel
+Once a record exists, update, add, start, batch, replace, cancel
 replacement, assignment change, remove, join, propose and vote return `closed`;
 the text states that the pool is completed, not explicitly closed (internally a
 distinct `completed` refusal).
@@ -657,8 +659,18 @@ completion ID, record version, digest, algorithm and section; cursors bind the
 digest and section and a foreign, stale or out-of-range cursor fails. Content
 slices are at most 16384 bytes at UTF-8 boundaries with exact field, offset,
 total length and SHA-256; an absent snapshot has no slice, an empty one has one
-empty slice. No key, key reference, signature or path appears. The complete wire
-and canonical vectors are in the Completion section of `contracts/pool-p1-wire.md`.
+empty slice. No key, key reference, signature, secret, worker token or local
+path appears in owner projections, logs, cursors or model-visible text. The
+complete wire and canonical vectors live in the cross-repo family contract
+`contracts/pool-p1-wire.md` (Completion section).
+
+Remaining trust-model and lifecycle limits: anti-rollback anchoring, key
+rotation, audit export and record deletion policy are not implemented. A plain
+integrity digest detects alteration only within the local trust model and is not
+proof of authorship or rollback resistance. Records and verifying evidence stay
+retained for as long as the pool is counted completed; releasing a Run hold or
+history pin allows external Run pruning without making historical Run facts
+retrievable or deleting the Pool record.
 
 ### Managed attempt binding (P-context and P1)
 
@@ -668,7 +680,7 @@ producer. Its private `_managed_intent_outcome_v1` and
 `_managed_namespace_seal_v1` calls verify the connected kernel peer and loaded
 executable before accessing the Store. A namespace seal fences later local work;
 it reports `draining` until tracked abort and settlement recovery is durable.
-The exact proposed wire is in the shared `contracts/pool-p1-wire.md`.
+The exact wire is defined in the cross-repo family contract `contracts/pool-p1-wire.md`.
 
 Pool verifies every pinned Pool or Run peer on Linux before it sends or
 accepts any bytes, following errata E13/E14 of the attempt-binding
@@ -737,7 +749,7 @@ Claude uses the raw `mcp__{server}__{command_name}`; Codex uses
 or that makes any Codex tool name longer than 128 bytes, because Codex would
 trim it or substitute a hash. Bridge verifies the same mapping and Pool checks
 the same association. Installed provider hook behavior remains subject to
-separate dobi qualification.
+separate native qualification.
 
 For a managed call the frontend prepares the original B1 context. The resident
 persists the pinned routes and original key, then asks Run for rootless ingress
@@ -1172,8 +1184,8 @@ delivery are separate facts. Inventory orders by pool ID; archive orders by
 retained proposal insertion sequence; other sections preserve existing cursor
 semantics. Pages observe current state independently; mutable offset sections
 require the revision fence on continuation.
-Store schema v15 has no historical timestamps: `source_timestamp:null` and
-coverage text disclose that absence. Complete encoded envelopes including the
+The current store schema does not populate historical source timestamps on
+observer pages: `source_timestamp:null` and coverage text disclose that absence. Complete encoded envelopes including the
 newline are capped at 1 MiB; oversized results fail explicitly without partial
 publication or silently advancing a cursor. Resident exchanges use the existing
 finite transport timeout; stdin waits for EOF without an execution deadline.
