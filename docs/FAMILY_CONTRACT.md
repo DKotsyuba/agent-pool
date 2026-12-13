@@ -19,7 +19,7 @@
 
 ### Pool chat v1
 
-The Linux owner ingress advertises exactly eight tools separately from the legacy
+The Linux owner ingress advertises exactly nine tools separately from the legacy
 managed catalog. The resident private socket hosts the Run-facing
 `chat_catalog_v1` and `member_call_v1` JSON-RPC methods. Both require
 `version: 1`. Membership refusals are JSON-RPC errors with code `-32000`
