@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Read};
 use tokio::{io::AsyncWriteExt, net::UnixStream};
@@ -706,19 +710,23 @@ fn process_fence(pid: u32, uid: u32) -> Result<(u64, u64), RunError> {
 /// unreadable or changed fact fails closed. PID reuse before the peer
 /// credential is read stays outside the guarantee, as on Run.
 #[cfg(target_os = "linux")]
-pub(crate) fn verify_peer(pid: u32, peer: &RunPeer) -> Result<(), RunError> {
+pub(crate) fn verify_peer(
+    pid: u32,
+    expected_uid: u32,
+    executable: &Path,
+    sha256: &str,
+) -> Result<(), RunError> {
     use crate::peer_proof::{
         clean_process, forbidden_interpreter, loader_preload_safe, write_excluded,
     };
-    if pid <= 1 || !peer.executable.is_absolute() || !hash_text(&peer.sha256) {
+    if pid <= 1 || !executable.is_absolute() || !hash_text(sha256) {
         return Err(RunError::Invalid);
     }
-    let configured = fs::canonicalize(&peer.executable).map_err(|_| RunError::Unknown)?;
-    if configured != peer.executable || forbidden_interpreter(&configured) || !loader_preload_safe()
-    {
+    let configured = fs::canonicalize(executable).map_err(|_| RunError::Unknown)?;
+    if configured != executable || forbidden_interpreter(&configured) || !loader_preload_safe() {
         return Err(RunError::Unknown);
     }
-    let fence = process_fence(pid, peer.expected_uid)?;
+    let fence = process_fence(pid, expected_uid)?;
     if !clean_process(pid) {
         return Err(RunError::Unknown);
     }
@@ -730,7 +738,7 @@ pub(crate) fn verify_peer(pid: u32, peer: &RunPeer) -> Result<(), RunError> {
     let opened = file.metadata().map_err(|_| RunError::Unknown)?;
     let expected = fs::metadata(&configured).map_err(|_| RunError::Unknown)?;
     if (opened.dev(), opened.ino()) != (expected.dev(), expected.ino())
-        || crate::config::trusted_executable_metadata(&opened, peer.expected_uid).is_err()
+        || crate::config::trusted_executable_metadata(&opened, expected_uid).is_err()
         || !write_excluded(&file)
     {
         return Err(RunError::Unknown);
@@ -751,17 +759,22 @@ pub(crate) fn verify_peer(pid: u32, peer: &RunPeer) -> Result<(), RunError> {
         || (loaded.dev(), loaded.ino()) != (opened.dev(), opened.ino())
         || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
         || fs::read_link(&exe).map_err(|_| RunError::Unknown)? != configured
-        || process_fence(pid, peer.expected_uid)? != fence
+        || process_fence(pid, expected_uid)? != fence
         || !clean_process(pid)
         || !loader_preload_safe()
-        || format!("{:x}", digest.finalize()) != peer.sha256
+        || format!("{:x}", digest.finalize()) != sha256
     {
         return Err(RunError::Unknown);
     }
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn verify_peer(_pid: u32, _peer: &RunPeer) -> Result<(), RunError> {
+pub(crate) fn verify_peer(
+    _pid: u32,
+    _expected_uid: u32,
+    _executable: &Path,
+    _sha256: &str,
+) -> Result<(), RunError> {
     Err(RunError::Unknown)
 }
 
@@ -785,8 +798,8 @@ impl RunPeer {
             executable: transport.executable.clone(),
             sha256: transport.sha256.clone(),
             route: Route {
-                component_store_id: transport.run_store_id.clone(),
-                route_id: transport.run_route_id.clone(),
+                component_store_id: transport.route.run_store_id.clone(),
+                route_id: transport.route.run_route_id.clone(),
                 worker_uid: uid,
             },
             pool_route: Route {
@@ -795,11 +808,11 @@ impl RunPeer {
                 worker_uid: uid,
             },
             bridge_route: Route {
-                component_store_id: transport.bridge_store_id.clone(),
-                route_id: transport.bridge_route_id.clone(),
+                component_store_id: transport.route.bridge_store_id.clone(),
+                route_id: transport.route.bridge_route_id.clone(),
                 worker_uid: uid,
             },
-            producer: transport.producer.clone(),
+            producer: transport.route.producer.clone(),
             recovery_capabilities: Vec::new(),
         })
     }
@@ -973,8 +986,12 @@ impl RunPeer {
         }
         let pid = u32::try_from(credentials.pid().ok_or(RunError::Unknown)?)
             .map_err(|_| RunError::Unknown)?;
-        let peer = self.clone();
-        tokio::task::spawn_blocking(move || verify_peer(pid, &peer))
+        let (expected_uid, executable, sha256) = (
+            self.expected_uid,
+            self.executable.clone(),
+            self.sha256.clone(),
+        );
+        tokio::task::spawn_blocking(move || verify_peer(pid, expected_uid, &executable, &sha256))
             .await
             .map_err(|_| RunError::Unknown)??;
         if stream.peer_cred().map_err(|_| RunError::Unknown)?.pid()
@@ -2304,21 +2321,12 @@ mod tests {
             child.1 = fs::read_to_string(&ready).unwrap().parse().unwrap();
             child
         };
-        let peer = |path: &std::path::Path, sha256: &str| {
-            local_peer(
-                root.join("attempt.sock"),
-                uid,
-                path.to_path_buf(),
-                sha256.into(),
-            )
-        };
-
         let clean = spawn(&executable, &[], &[]);
-        assert_eq!(verify_peer(clean.1, &peer(&executable, &sha256)), Ok(()));
+        assert_eq!(verify_peer(clean.1, uid, &executable, &sha256), Ok(()));
         // Wrong build: the loaded bytes do not have the pinned digest.
         let other = format!("{:x}", Sha256::digest(b"another build"));
         assert_eq!(
-            verify_peer(clean.1, &peer(&executable, &other)),
+            verify_peer(clean.1, uid, &executable, &other),
             Err(RunError::Unknown)
         );
         // The kernel denies writes to the running file; the proof depends on it.
@@ -2331,13 +2339,13 @@ mod tests {
         for mode in [0o775, 0o757] {
             fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(
-                verify_peer(clean.1, &peer(&executable, &sha256)),
+                verify_peer(clean.1, uid, &executable, &sha256),
                 Err(RunError::Unknown),
                 "mode {mode:o}"
             );
         }
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(verify_peer(clean.1, &peer(&executable, &sha256)), Ok(()));
+        assert_eq!(verify_peer(clean.1, uid, &executable, &sha256), Ok(()));
         // Current owner: a loaded file owned by neither the UID nor root is refused.
         let loaded = fs::metadata(format!("/proc/{}/exe", clean.1)).unwrap();
         assert_eq!(
@@ -2357,7 +2365,7 @@ mod tests {
         ] {
             let loaded = spawn(&executable, &[], &[variable]);
             assert_eq!(
-                verify_peer(loaded.1, &peer(&executable, &sha256)),
+                verify_peer(loaded.1, uid, &executable, &sha256),
                 Err(RunError::Unknown),
                 "{}",
                 variable.0
@@ -2377,7 +2385,7 @@ mod tests {
                 executable
             );
             assert_eq!(
-                verify_peer(traced.1, &peer(&executable, &sha256)),
+                verify_peer(traced.1, uid, &executable, &sha256),
                 Err(RunError::Unknown)
             );
         } else {
@@ -2390,7 +2398,7 @@ mod tests {
         fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).unwrap();
         let named = spawn(&interpreter, &[], &[]);
         assert_eq!(
-            verify_peer(named.1, &peer(&interpreter, &sha256)),
+            verify_peer(named.1, uid, &interpreter, &sha256),
             Err(RunError::Unknown)
         );
 
@@ -2400,13 +2408,13 @@ mod tests {
         fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
         fs::rename(&replacement, &executable).unwrap();
         assert_eq!(
-            verify_peer(clean.1, &peer(&executable, &sha256)),
+            verify_peer(clean.1, uid, &executable, &sha256),
             Err(RunError::Unknown)
         );
         let fresh = spawn(&executable, &[], &[]);
-        assert_eq!(verify_peer(fresh.1, &peer(&executable, &sha256)), Ok(()));
+        assert_eq!(verify_peer(fresh.1, uid, &executable, &sha256), Ok(()));
         assert_eq!(
-            verify_peer(clean.1, &peer(&executable, &sha256)),
+            verify_peer(clean.1, uid, &executable, &sha256),
             Err(RunError::Unknown)
         );
     }

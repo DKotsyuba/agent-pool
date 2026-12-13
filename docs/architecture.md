@@ -61,8 +61,10 @@ Shared history includes direct and owner messages, while delivery audiences diff
 posts go to members, direct messages to one member, explicit owner messages to the
 external owner. The sender's tool receipt replaces its own extra wakeup.
 A chat owner message without a bound address is recorded and its receipt reports
-that nobody will be woken. On its resident outbox tick, Pool checks open chats with
-a bound address and uses Run execution state to detect idle seats. When all seats
+that nobody will be woken. Pool rotates through addressed open chats every five
+seconds, independently of delivery. It limits repeated Run observations of the
+same chat to once every 5–30 seconds based on the configured stall threshold.
+When all seats
 are idle and the latest history event is old enough and is from someone other than
 the owner, Pool queues one automatic owner message with recent member excerpts.
 The `stall_threshold_secs` setting defaults to 1200. The idle episode and notice

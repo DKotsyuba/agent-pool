@@ -214,6 +214,9 @@ struct QuotaSnapshot {
 
 #[derive(Deserialize)]
 struct QuotaAccount {
+    /// Quota exposes owner-only observations, which cannot be used for a Pool recovery.
+    #[serde(default)]
+    observe_only: bool,
     models: Vec<QuotaModel>,
 }
 
@@ -251,6 +254,7 @@ impl QuotaSnapshot {
         for model in self
             .accounts
             .iter()
+            .filter(|account| !account.observe_only)
             .flat_map(|account| &account.models)
             .filter(|row| row.provider == provider && row.model == failure.model)
         {
@@ -485,10 +489,10 @@ impl Schedule {
 }
 
 /// Bounds a scheduler read so an unavailable Run cannot monopolize a resident tick.
-async fn observe(config: &Config, agent_id: &str) -> Option<integrations::RunObservation> {
+async fn observe(config: &Config, agent_id: &str) -> Option<integrations::RunActivity> {
     tokio::time::timeout(
         Duration::from_secs(2),
-        integrations::observe_run(config, agent_id, None),
+        integrations::observe_run_activity(config, agent_id),
     )
     .await
     .ok()?

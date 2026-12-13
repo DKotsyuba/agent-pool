@@ -2,7 +2,20 @@
 
 ## [Unreleased]
 
+## 0.5.1
+
 ### Changed
+
+- Chat stall checks run independently of delivery. Status-only chat reads use
+  Run's exact agent lookup when available, avoiding native address observations.
+- The managed Run reader and attempt transport share route validation while
+  retaining their separate executable grants and existing configuration fields.
+
+### Fixed
+
+- Owner-only quota observations no longer trigger automatic member recovery.
+
+### Shared libraries
 
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private

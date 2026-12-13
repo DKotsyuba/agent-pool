@@ -33,7 +33,8 @@ impl Run {
                 reply["result"] =
                     json!({"schema_version":1,"product":"agent-run","store_id":RUN_STORE});
             }
-            Some("agent_integration") => {
+            Some("list_agents") => {
+                assert_eq!(context["limit"], 1);
                 let failed = context["agent_id"] == agent(self.failed);
                 let sequence = if failed {
                     self.sequence.load(Ordering::SeqCst)
@@ -49,13 +50,12 @@ impl Run {
                     "running"
                 };
                 reply["result"] = json!({
-                    "schema_version":1, "agent":{
+                    "items":[{
                         "agent_id":context["agent_id"],"status":status,"sequence":sequence,
                         "model":"test","finished_at":FAILURE_TIME,
                         "failure_kind":*self.failure_kind.lock().unwrap_or_else(|e| e.into_inner()),
                         "failure_text":"failover_blocked: no_eligible_account"
-                    },
-                    "communication":{"state":"unknown","reason":"unavailable"}
+                    }]
                 });
             }
             Some("resume") => {
@@ -103,6 +103,7 @@ struct Case {
     run: Arc<Run>,
     fresh: Arc<AtomicBool>,
     exhausted: Arc<AtomicBool>,
+    observe_only: Arc<AtomicBool>,
 }
 
 impl Drop for Case {
@@ -143,6 +144,8 @@ impl Case {
         let fresh_reply = fresh.clone();
         let exhausted = Arc::new(AtomicBool::new(false));
         let exhausted_reply = exhausted.clone();
+        let observe_only = Arc::new(AtomicBool::new(false));
+        let observe_only_reply = observe_only.clone();
         config.quota_socket = Some(root.path().join("quota.sock"));
         let quota_peer = mock(
             config
@@ -156,14 +159,18 @@ impl Case {
                 );
                 let fresh = fresh_reply.load(Ordering::SeqCst);
                 let exhausted = exhausted_reply.load(Ordering::SeqCst);
-                json!({"version":1,"result":{"schema_version":2,"revision":1,
+                let mut reply = json!({"version":1,"result":{"schema_version":2,"revision":1,
                 "evaluated_at":FAILURE_TIME+60.0,"accounts":[{"models":[{
                     "provider":"fixture","model":"test","state":if exhausted { "exhausted" } else { "known" },
                     "state_validity":{"kind":"until","at":253400000000.0},
                     "evidence":"fresh","remaining_percent":if exhausted { 0 } else { 80 },
                     "exhausted_until":4102444800.0,
                     "newest_observed_at":if fresh { FAILURE_TIME+1.0 } else { FAILURE_TIME }
-                }]}]}})
+                }]}]}});
+                if observe_only_reply.load(Ordering::SeqCst) {
+                    reply["result"]["accounts"][0]["observe_only"] = json!(true);
+                }
+                reply
             },
         )?;
         Ok(Self {
@@ -175,6 +182,7 @@ impl Case {
             run,
             fresh,
             exhausted,
+            observe_only,
         })
     }
 
@@ -273,6 +281,10 @@ async fn recovery_waits_for_fresh_evidence_and_resumes_once() -> TestResult {
     );
     assert!(case.run.calls().is_empty());
     case.fresh.store(true, Ordering::SeqCst);
+    case.observe_only.store(true, Ordering::SeqCst);
+    case.tick().await?;
+    assert!(case.run.calls().is_empty());
+    case.observe_only.store(false, Ordering::SeqCst);
     case.tick().await?;
     case.tick().await?;
     let calls = case.run.calls();

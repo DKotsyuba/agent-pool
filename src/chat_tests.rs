@@ -3225,23 +3225,119 @@ fn stall_notices(store: &mut Store) -> Result<Vec<String>, Fault> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Samples real status replies over the synthetic Run endpoint, including a busy roster.
+/// Cooldowns suppress repeated reads of a single chat without delaying other chats in a rotation.
+#[test]
+fn stall_cooldown_does_not_delay_long_rotation() {
+    let mut schedule = StallSchedule::default();
+    let start = Instant::now();
+    let spacing = Duration::from_secs(30);
+    assert!(schedule.sample_due("single", start, spacing));
+    for seconds in [5, 10, 15, 20, 25] {
+        assert!(!schedule.sample_due("single", start + Duration::from_secs(seconds), spacing));
+    }
+    assert!(schedule.sample_due("single", start + spacing, spacing));
+
+    let chats: Vec<_> = (0..20).map(|id| format!("pool-{id}")).collect();
+    let mut schedule = StallSchedule::default();
+    for cycle in 0..2 {
+        // Include the existing cursor reset tick between complete rotations.
+        for (index, chat) in chats.iter().enumerate() {
+            let tick = cycle * (chats.len() + 1) + index;
+            assert!(schedule.sample_due(
+                chat,
+                start + Duration::from_secs(5 * tick as u64),
+                spacing
+            ));
+            assert!(schedule.sampled.len() <= 6);
+        }
+    }
+}
+
+/// A stalled read cancels on shutdown; SQLite failures are reported to the resident supervisor.
+#[tokio::test]
+async fn stall_monitor_stops_during_read_and_surfaces_store_fault()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let batch = reserve(&store, Some("test/codex/route/owner")).await?;
+    install(&store, &batch).await?;
+    let pool_id = batch.pool_id.clone();
+    let member = Author::Member(batch.jobs[0].member_id.clone());
+    stored(&store, move |store| {
+        let db = store.test_db();
+        let (pool, _) = crate::store::pool(db, &pool_id)?;
+        crate::store::append_event(
+            db,
+            &pool,
+            "message",
+            member,
+            "Pending question".into(),
+            None,
+        )?;
+        Ok(())
+    })
+    .await?;
+    let socket = config.run_socket.as_ref().ok_or("Run socket")?;
+    let run = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let request_stop = async {
+        let (mut stream, _) = run.accept().await?;
+        let _: Value = serde_json::from_slice(&integrations::read_frame(&mut stream).await?)?;
+        stop.send(true)?;
+        // Keep the connection open with no reply until the monitor cancels its read.
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (observed, stopping) = tokio::time::timeout(Duration::from_millis(1500), async {
+        tokio::join!(
+            monitor_stalls(config.clone(), store.clone(), stopped),
+            request_stop
+        )
+    })
+    .await?;
+    observed?;
+    stopping?;
+    stored(&store, |store| {
+        assert!(stall_notices(store)?.is_empty());
+        store.test_db().execute("UPDATE pools SET data='{'", [])?;
+        Ok(())
+    })
+    .await?;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    assert!(matches!(
+        monitor_stalls(config, store, stopped).await,
+        Err(Fault::Internal)
+    ));
+    Ok(())
+}
+
+/// Samples a full roster without native communication lookups and sees a resumed execution.
 #[tokio::test]
 async fn chat_stall_requires_terminal_run_status_for_every_member()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_root, config, store) = fixture()?;
-    let batch = reserve(&store, Some("test/codex/route/owner")).await?;
+    let mut args = input(Some("test/codex/route/owner"));
+    args["members"] = json!(vec![spec("implement"); crate::domain::MAX_MEMBERS]);
+    let batch = stored(&store, move |store| state::start(store, parse(args)?, 1002)).await?;
     install(&store, &batch).await?;
     let roster = stored(&store, move |store| {
         crate::store::bindings(store.test_db(), &batch.pool_id)
     })
     .await?;
+    let resumed_agent = agent(1);
+    let resumed_seat = roster
+        .iter()
+        .position(|seat| seat.run_id.as_deref() == Some(&resumed_agent))
+        .ok_or("resumed seat")?;
+    assert_eq!(roster.len(), 20);
     let path = config.run_socket.as_ref().ok_or("Run socket")?;
     let run = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
 
-    for status in ["running", "succeeded"] {
+    for (status, sequence) in [("running", 1), ("succeeded", 2)] {
         let reply = async {
+            let (mut identity_requests, mut activity_requests) = (0, 0);
             for _ in 0..roster.len() + 2 {
                 let (mut stream, _) = run.accept().await.map_err(|_| Fault::Unavailable)?;
                 let request: Value =
@@ -3249,13 +3345,19 @@ async fn chat_stall_requires_terminal_run_status_for_every_member()
                         .map_err(|_| Fault::Internal)?;
                 let result = match request["method"].as_str() {
                     Some("capabilities") => {
+                        identity_requests += 1;
                         json!({"schema_version":1,"product":"agent-run","store_id":RUN_STORE})
                     }
-                    Some("agent_integration") => {
+                    Some("list_agents") => {
+                        activity_requests += 1;
+                        assert_eq!(request["params"]["limit"], 1);
                         let id = &request["params"]["agent_id"];
-                        let status = if *id == agent(1) { status } else { "succeeded" };
-                        json!({"schema_version":1,"agent":{"agent_id":id,"sequence":1,"status":status,"finished_at":100.5},
-                            "communication":{"state":"unknown","reason":"terminal"}})
+                        let (status, sequence) = if *id == resumed_agent {
+                            (status, sequence)
+                        } else {
+                            ("succeeded", 1)
+                        };
+                        json!({"items":[{"agent_id":id,"sequence":sequence,"status":status,"finished_at":100.5}]})
                     }
                     _ => return Err(Fault::Invalid),
                 };
@@ -3265,16 +3367,24 @@ async fn chat_stall_requires_terminal_run_status_for_every_member()
                 )
                 .await?;
             }
-            Ok::<_, Fault>(())
+            Ok::<_, Fault>((identity_requests, activity_requests))
         };
-        let (activity, replied) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let started = std::time::Instant::now();
+        let (activity, replied) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(stall_activity(&config, &roster), reply)
         })
         .await?;
-        replied?;
+        let (identity_requests, activity_requests) = replied?;
+        assert_eq!((identity_requests, activity_requests), (2, 20));
+        eprintln!(
+            "sampled 20 seats in {} ms with {identity_requests} identity and {activity_requests} activity reads",
+            started.elapsed().as_millis(),
+        );
+        let mut sequences = vec![1; 20];
+        sequences[resumed_seat] = sequence;
         assert_eq!(
             activity,
-            Some((vec![1; 3], status == "succeeded", Some(100_500)))
+            Some((sequences, status == "succeeded", Some(100_500)))
         );
     }
     Ok(())

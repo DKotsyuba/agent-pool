@@ -11,7 +11,10 @@ use crate::{
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 
 const VERSION: u32 = 1;
@@ -757,7 +760,7 @@ async fn process_state(config: &Config, reply: &mut ChatReply) {
             observations.spawn(async move {
                 (
                     index,
-                    integrations::observe_run(&config, &agent, None).await,
+                    integrations::observe_run_activity(&config, &agent).await,
                 )
             });
         }
@@ -771,7 +774,7 @@ async fn process_state(config: &Config, reply: &mut ChatReply) {
             {
                 "waiting for quota".into()
             } else {
-                observation.runtime
+                observation.runtime.into()
             };
             overview.roster[index].sequence = Some(observation.sequence);
         }
@@ -882,27 +885,69 @@ pub(crate) async fn connect_owner(path: &Path, uid: u32) -> Result<UnixStream, F
     }
 }
 
-/// Samples one addressed chat per outbox tick, then commits any eligible stall notice.
-pub(crate) async fn check_stall(
+/// Cursor and short-lived cooldowns for addressed chats. Only recently sampled chats are retained.
+#[derive(Default)]
+struct StallSchedule {
+    cursor: String,
+    sampled: Vec<(String, Instant)>,
+}
+
+impl StallSchedule {
+    /// Allow a new observation once the chat's cooldown expires.
+    fn sample_due(&mut self, pool_id: &str, now: Instant, spacing: Duration) -> bool {
+        self.sampled
+            .retain(|(_, at)| now.duration_since(*at) < spacing);
+        if self.sampled.iter().any(|(id, _)| id == pool_id) {
+            return false;
+        }
+        self.sampled.push((pool_id.to_owned(), now));
+        true
+    }
+}
+
+/// Rotates every five seconds independently of delivery, limiting repeat reads for sparse chats.
+pub(crate) async fn monitor_stalls(
+    config: Config,
+    store: SharedStore,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Fault> {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let spacing = Duration::from_secs(u64::from(config.stall_threshold_secs.clamp(5, 30)));
+    let mut schedule = StallSchedule::default();
+    while !*stopped.borrow() {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            _ = interval.tick() => check_stall(&config, &store, &mut schedule, spacing, &mut stopped).await?,
+        }
+    }
+    Ok(())
+}
+
+/// Samples one addressed chat, abandoning a read on shutdown before recording a notice.
+async fn check_stall(
     config: &Config,
     store: &SharedStore,
-    cursor: &mut String,
+    schedule: &mut StallSchedule,
+    spacing: Duration,
+    stopped: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Fault> {
-    if config.run_socket.is_none() {
-        return Ok(());
-    }
-    let after = cursor.clone();
+    let after = schedule.cursor.clone();
     let (next, candidate) = stored(store, move |store| state::next_stall(store, &after)).await?;
-    *cursor = next;
+    schedule.cursor = next;
     let Some(candidate) = candidate else {
         return Ok(());
     };
-    let Ok(Some((sequences, idle, finished_at_ms))) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        stall_activity(config, &candidate.roster),
-    )
-    .await
-    else {
+    if !schedule.sample_due(&candidate.pool_id, Instant::now(), spacing) {
+        return Ok(());
+    }
+    let sample = tokio::select! {
+        biased;
+        _ = stopped.changed() => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(2), stall_activity(config, &candidate.roster)) => result,
+    };
+    let Ok(Some((sequences, idle, finished_at_ms))) = sample else {
         return Ok(());
     };
     let threshold = u64::from(config.stall_threshold_secs) * 1000;
@@ -938,7 +983,7 @@ async fn stall_activity(
         probes.spawn(async move {
             (
                 index,
-                integrations::observe_run(&config, &agent, None).await,
+                integrations::observe_run_activity(&config, &agent).await,
             )
         });
     }

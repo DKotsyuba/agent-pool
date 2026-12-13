@@ -377,7 +377,9 @@ fn missing_lock_is_not_recreated_without_recovery_opt_in() {
     let a = fixture(t.path(), "0.1.0", 0);
     install(&a, &h, &bin, options()).unwrap();
     let lock = h.join("standalone/install.lock");
-    let before = fs::symlink_metadata(&lock).unwrap();
+    // Keep the unlinked inode alive so the filesystem cannot immediately recycle it.
+    let original = fs::File::open(&lock).unwrap();
+    let before = original.metadata().unwrap();
     fs::remove_file(&lock).unwrap();
     assert!(install(&a, &h, &bin, options()).is_err());
     assert!(use_version(&h, &bin, "0.1.0", options()).is_err());
@@ -396,6 +398,7 @@ fn missing_lock_is_not_recreated_without_recovery_opt_in() {
     .unwrap();
     let recovered = fs::symlink_metadata(&lock).unwrap();
     assert_ne!(recovered.ino(), before.ino());
+    drop(original);
     assert_eq!(mode(&lock), 0o600);
     assert!(install(&a, &h, &bin, options()).is_ok());
 }

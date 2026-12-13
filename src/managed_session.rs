@@ -125,8 +125,8 @@ fn validate_frozen(
         || frozen.context.producer != config.bridge_producer_id
         || frozen.context.audience != config.bridge_audience
         || binding.bridge_route != pin.route
-        || binding.run_route.component_store_id != transport.run_store_id
-        || binding.run_route.route_id != transport.run_route_id
+        || binding.run_route.component_store_id != transport.route.run_store_id
+        || binding.run_route.route_id != transport.route.run_route_id
         || binding.run_route.worker_uid != config.expected_uid
     {
         return Err(Fault::Conflict);
@@ -156,8 +156,8 @@ pub(crate) async fn frontend(
     let proof =
         bridge_sdk::extract_native_evidence(host, &metadata).map_err(|_| Fault::Unauthorized)?;
     let route = Route {
-        component_store_id: transport.bridge_store_id.clone(),
-        route_id: transport.bridge_route_id.clone(),
+        component_store_id: transport.route.bridge_store_id.clone(),
+        route_id: transport.route.bridge_route_id.clone(),
         worker_uid: config.expected_uid,
     };
     let cfg = config.clone();
