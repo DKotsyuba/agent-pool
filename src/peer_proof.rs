@@ -4,9 +4,9 @@
 //! build in effect: a dynamic-loader override, a tracer, or a loaded file that
 //! the kernel does not protect from writes while it runs. Every unreadable or
 //! ambiguous fact fails closed. No wall clock or file timestamp grants authority.
-use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::{fs::File, io::Read};
+use std::fs::File;
+use std::path::Path;
 
 /// Largest initial environment read from procfs.
 #[cfg(target_os = "linux")]
@@ -86,12 +86,8 @@ pub(crate) fn forbidden_interpreter(path: &Path) -> bool {
 /// Reads at most `limit` bytes; a longer file is an error, never a truncation.
 #[cfg(target_os = "linux")]
 fn bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(std::io::Error::other("procfs fact oversized"));
-    }
-    Ok(bytes)
+    // Oversize is the shared `InvalidData`; callers only distinguish it from `NotFound`.
+    agent_mcp_fs::read_bounded(File::open(path)?, limit)
 }
 
 /// A NUL-terminated environment block without any dynamic-loader variable.
@@ -314,7 +310,16 @@ mod tests {
         assert!(!blank_preload_list(&list));
         std::fs::write(&list, vec![b' '; 64 * 1024 + 1])?;
         assert!(!blank_preload_list(&list));
-        assert!(!blank_preload_list(directory.path()));
+        // Oversize is `InvalidData`; only an absent file is `NotFound`.
+        assert!(matches!(
+            bounded(&list, MAX_PRELOAD),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        std::fs::remove_file(&list)?;
+        assert!(matches!(
+            bounded(&list, MAX_PRELOAD),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
         Ok(())
     }
 

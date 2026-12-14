@@ -2219,7 +2219,7 @@ fn downgrade_for_completion_test(db: &rusqlite::Connection, version: i64) {
 #[test]
 fn p3_completion_migration_history_and_downgrade() {
     assert_eq!(
-        i64::from(family_delivery::CURRENT_STATE_SCHEMA),
+        i64::from(crate::CURRENT_STATE_SCHEMA),
         completion::SCHEMA_VERSION
     );
     for prior in [9, 10, 11] {
@@ -2672,6 +2672,7 @@ async fn p3_hold_lost_ack_release_over_operator_socket() {
         quota_socket: None,
         quota_peer_uid: None,
         auto_resume: true,
+        stall_threshold_secs: crate::config::default_stall_threshold_secs(),
         notice_ttl_secs: crate::config::default_notice_ttl_secs(),
         managed_run_reader: None,
         observer_socket: None,
@@ -2758,6 +2759,7 @@ fn worker_config(fixture: &Fixture, sockets: &tempfile::TempDir) -> crate::confi
         quota_socket: None,
         quota_peer_uid: None,
         auto_resume: true,
+        stall_threshold_secs: crate::config::default_stall_threshold_secs(),
         notice_ttl_secs: crate::config::default_notice_ttl_secs(),
         managed_run_reader: None,
         observer_socket: None,

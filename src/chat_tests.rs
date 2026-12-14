@@ -297,6 +297,116 @@ async fn install(store: &SharedStore, batch: &state::ChatBatch) -> Result<(), Fa
     .await
 }
 
+async fn stored_seat_name(
+    store: &SharedStore,
+    seat: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let seat = seat.to_owned();
+    stored(store, move |store| {
+        Ok(crate::store::binding_any(store.test_db(), &seat)?
+            .0
+            .member
+            .name)
+    })
+    .await
+    .map_err(Into::into)
+}
+
+/// The shared crate reproduces the three vectors of Pool's former local copy.
+#[test]
+fn chat_name_parity_vectors() {
+    use agent_mcp_names::{display, name};
+    assert_eq!(name("example/claude/default/session"), "Shaded Snow");
+    assert_eq!(name("example/codex/default/session"), "Elastic Glade");
+    assert_eq!(name("pool-a/member-1"), "Beaded Cube");
+    assert_eq!(display(Some("  Given  "), "pool-a/member-1"), "Given");
+    assert_eq!(display(Some("   "), "pool-a/member-1"), "Beaded Cube");
+    assert_eq!(display(None, "pool-a/member-1"), "Beaded Cube");
+}
+
+/// A new chat seat is named from the Run lineage root it runs as, once and only
+/// on its first installed admission; earlier seats keep their stored name.
+#[tokio::test]
+async fn chat_seat_name_follows_run_lineage_root() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    let batch = reserve(&store, None).await?;
+    // Run has not admitted the lineage yet: the seat shows its provisional name.
+    for job in &batch.jobs {
+        assert_eq!(
+            stored_seat_name(&store, &job.member_id).await?,
+            agent_mcp_names::name(&job.member_id)
+        );
+    }
+    install(&store, &batch).await?;
+    for (index, job) in batch.jobs.iter().enumerate() {
+        assert_eq!(
+            stored_seat_name(&store, &job.member_id).await?,
+            agent_mcp_names::name(&agent(index)),
+            "seat {index}"
+        );
+    }
+    // An identical receipt replay must not touch the name stored before.
+    let seat = batch.jobs[0].member_id.clone();
+    stored(&store, move |store| {
+        let (mut binding, current) = crate::store::binding_any(store.test_db(), &seat)?;
+        binding.member.name = "Kept Name".into();
+        crate::store::save_binding(store.test_db(), &binding, current)?;
+        Ok(())
+    })
+    .await?;
+    install(&store, &batch).await?;
+    assert_eq!(
+        stored_seat_name(&store, &batch.jobs[0].member_id).await?,
+        "Kept Name"
+    );
+    assert_eq!(
+        stored_seat_name(&store, &batch.jobs[1].member_id).await?,
+        agent_mcp_names::name(&agent(1))
+    );
+    Ok(())
+}
+
+/// Managed seats named by their owner keep that name.
+#[tokio::test]
+async fn chat_managed_seat_keeps_owner_name() -> Result<(), Box<dyn std::error::Error>> {
+    let (_root, _config, store) = fixture()?;
+    stored(&store, |store| {
+        let actor = crate::domain::Actor::verified("legacy owner".into(), "legacy", "owner")?;
+        let Reply::Receipt(created) = store.execute(
+            &actor,
+            &Command::Create(Create {
+                request_key: "managed".into(),
+                name: "Managed".into(),
+                purpose: "Persistent pool".into(),
+                acceptance: None,
+            }),
+        )?
+        else {
+            return Err(Fault::Internal);
+        };
+        let command = command(
+            "pool_add",
+            json!({"pool_id":created.pool_id,"expected_revision":1,
+            "request_key":"managed-seat","address":"test/codex/route/managed",
+            "name":"Owner Chosen","role":"review","task":"Review"}),
+        )?;
+        let Reply::Receipt(added) = store.execute(&actor, &command)? else {
+            return Err(Fault::Internal);
+        };
+        let seat = added.created_id.ok_or(Fault::Internal)?;
+        assert_eq!(
+            crate::store::binding_any(store.test_db(), &seat)?
+                .0
+                .member
+                .name,
+            "Owner Chosen"
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 /// Member authorization, filtered durable history, unanimous agreement, and owner recovery.
 #[tokio::test]
 async fn chat_mixed_profiles_complete_without_owner_address()
@@ -332,6 +442,25 @@ async fn complete_with_address(
         .filter_map(|row| row["name"].as_str())
         .collect::<Vec<_>>();
     assert_eq!(names, MEMBER_TOOLS);
+    for tool in catalog["result"]["tools"].as_array().ok_or("catalog")? {
+        match tool["name"].as_str() {
+            Some("pool_post" | "pool_send_member") => {
+                let description = tool["description"].as_str().ok_or("description")?;
+                assert!(description.contains("never reaches or wakes the leader"));
+                assert!(description.contains("pool_notify_owner"));
+            }
+            Some("pool_notify_owner") => assert!(
+                tool["description"]
+                    .as_str()
+                    .ok_or("description")?
+                    .contains("must use pool_notify_owner")
+            ),
+            _ => (),
+        }
+    }
+    let onboarding = batch.jobs[0].spec.to_string();
+    assert!(onboarding.contains("must go through pool_notify_owner"));
+    assert!(onboarding.contains("pool_post and pool_send_member never reach or wake the leader"));
     let wrong_version =
         call(json!({"jsonrpc":"2.0","id":1,"method":"chat_catalog_v1","params":{"version":2}}))
             .await;
@@ -453,7 +582,13 @@ async fn complete_with_address(
         "owner-note",
         json!({"expected_revision":5,"body":format!("owner-only {}", "x".repeat(2048))}),
     );
-    assert!(ok(&call(note).await));
+    let receipt = call(note.clone()).await;
+    assert!(ok(&receipt));
+    assert_eq!(
+        reply_text(&receipt).contains("no leader address: nobody will be woken"),
+        address.is_none()
+    );
+    assert_eq!(call(note).await, receipt);
     assert!(!reply_text(&call(get_history(1)).await).contains(&"x".repeat(20)));
     let pid = batch.pool_id.clone();
     let sender = batch.jobs[0].member_id.clone();
@@ -2752,6 +2887,7 @@ async fn chat_backlog_digest_orders_and_bounds_publications()
                 let params = freeze_backlog_notice(store, effect.clone(), 121)?;
                 let after = crate::observer::now()?;
                 assert_eq!(params.kind, "pool.chat-digest");
+                assert_eq!(params.mode, bridge_sdk::bridge_protocol::Mode::Auto);
                 assert!(!params.urgent);
                 assert!((before + 121_000..=after + 121_000).contains(
                     &params.expires_at_ms.ok_or(Fault::Internal)?
@@ -2969,3 +3105,290 @@ async fn chat_backlog_proposal_separates_digest_runs() -> Result<(), Box<dyn std
     .await?;
     Ok(())
 }
+
+/// Fake receipt time exercises the same store transition used by the resident tick.
+#[tokio::test]
+async fn chat_stall_is_durable_and_rearms_after_activity() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (_root, config, shared) = fixture()?;
+    assert_eq!(config.stall_threshold_secs, 1200);
+    let batch = reserve(&shared, Some("test/codex/route/owner")).await?;
+    install(&shared, &batch).await?;
+    let pid = batch.pool_id;
+    let member = batch.jobs[0].member_id.clone();
+    let mut store = shared.lock().map_err(|_| Fault::Internal)?;
+    let (pool, _) = crate::store::pool(store.test_db(), &pid)?;
+    let member = Author::Member(member);
+    let threshold = u64::from(config.stall_threshold_secs) * 1000;
+
+    crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        member.clone(),
+        "This predates the last leader message".into(),
+        None,
+    )?;
+    // Even an old leader message suppresses a notice.
+    let leader = crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        Author::Leader,
+        "Last leader turn".into(),
+        None,
+    )?;
+    assert!(state::next_stall(&store, "")?.1.is_none());
+    let question = crate::store::append_event(
+        store.test_db(),
+        &pool,
+        "message",
+        member,
+        "Which option should we use?".into(),
+        None,
+    )?;
+    let base = question.recorded_at_ms.ok_or(Fault::Internal)?;
+    assert!(leader.event_id < question.event_id);
+    stall_sample(
+        &mut store,
+        vec![1; 3],
+        true,
+        base + threshold - 1,
+        threshold,
+    )?;
+    assert!(stall_notices(&mut store)?.is_empty());
+    stall_sample(&mut store, vec![1; 3], false, base + threshold, threshold)?;
+    assert!(stall_notices(&mut store)?.is_empty());
+
+    let idle = base + threshold + 1;
+    stall_sample(&mut store, vec![1; 3], true, idle, threshold)?;
+    stall_sample(&mut store, vec![1; 3], true, idle + threshold, threshold)?;
+    let notices = stall_notices(&mut store)?;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains(&format!("Mixed profiles ({pid})")));
+    assert!(notices[0].contains("idle for 0 seconds"));
+    assert!(notices[0].contains("Which option should we use?"));
+    assert!(!notices[0].contains("predates"));
+
+    // Open the same SQLite database again and keep sampling the same idle lineage.
+    drop(store);
+    drop(shared);
+    let mut store = Store::open(&config.database_path)?;
+    stall_sample(
+        &mut store,
+        vec![1; 3],
+        true,
+        idle + 2 * threshold,
+        threshold,
+    )?;
+    assert_eq!(stall_notices(&mut store)?, notices);
+
+    // A member's new execution re-arms the pool even without a new chat message.
+    let resumed = idle + 3 * threshold;
+    stall_sample(&mut store, vec![2, 1, 1], false, resumed, threshold)?;
+    assert_eq!(stall_notices(&mut store)?, notices);
+    stall_sample(&mut store, vec![2, 1, 1], true, resumed + 1, threshold)?;
+    assert_eq!(stall_notices(&mut store)?.len(), 2);
+
+    store.test_db().execute(
+        "UPDATE chat_pools SET owner_address=NULL WHERE pool=?1",
+        [&pid],
+    )?;
+    assert!(state::next_stall(&store, "")?.0.is_empty());
+    Ok(())
+}
+
+/// Applies a sampled roster at a fake wall clock instant.
+fn stall_sample(
+    store: &mut Store,
+    sequences: Vec<u64>,
+    idle: bool,
+    now: u64,
+    threshold: u64,
+) -> Result<(), Fault> {
+    let candidate = state::next_stall(store, "")?.1.ok_or(Fault::Internal)?;
+    state::record_stall(store, candidate, sequences, idle, None, now, threshold)
+}
+
+/// Reads the owner outbox and checks that every automatic delivery has a service event.
+fn stall_notices(store: &mut Store) -> Result<Vec<String>, Fault> {
+    let mut statement = store.test_db().prepare(
+        "SELECT json_extract(f.data,'$.work.text') FROM effects f JOIN events e
+         ON f.pool=e.pool AND json_extract(f.data,'$.work.text')
+            LIKE 'Pool '||e.pool||' event '||e.id||' (owner_message).%'
+         WHERE json_extract(e.data,'$.kind')='owner_message'
+         AND json_extract(e.data,'$.author.kind')='service'
+         AND json_extract(f.data,'$.work.scope')='owner:'||e.pool ORDER BY e.id",
+    )?;
+    Ok(statement
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Cooldowns suppress repeated reads of a single chat without delaying other chats in a rotation.
+#[test]
+fn stall_cooldown_does_not_delay_long_rotation() {
+    let mut schedule = StallSchedule::default();
+    let start = Instant::now();
+    let spacing = Duration::from_secs(30);
+    assert!(schedule.sample_due("single", start, spacing));
+    for seconds in [5, 10, 15, 20, 25] {
+        assert!(!schedule.sample_due("single", start + Duration::from_secs(seconds), spacing));
+    }
+    assert!(schedule.sample_due("single", start + spacing, spacing));
+
+    let chats: Vec<_> = (0..20).map(|id| format!("pool-{id}")).collect();
+    let mut schedule = StallSchedule::default();
+    for cycle in 0..2 {
+        // Include the existing cursor reset tick between complete rotations.
+        for (index, chat) in chats.iter().enumerate() {
+            let tick = cycle * (chats.len() + 1) + index;
+            assert!(schedule.sample_due(
+                chat,
+                start + Duration::from_secs(5 * tick as u64),
+                spacing
+            ));
+            assert!(schedule.sampled.len() <= 6);
+        }
+    }
+}
+
+/// A stalled read cancels on shutdown; SQLite failures are reported to the resident supervisor.
+#[tokio::test]
+async fn stall_monitor_stops_during_read_and_surfaces_store_fault()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let batch = reserve(&store, Some("test/codex/route/owner")).await?;
+    install(&store, &batch).await?;
+    let pool_id = batch.pool_id.clone();
+    let member = Author::Member(batch.jobs[0].member_id.clone());
+    stored(&store, move |store| {
+        let db = store.test_db();
+        let (pool, _) = crate::store::pool(db, &pool_id)?;
+        crate::store::append_event(
+            db,
+            &pool,
+            "message",
+            member,
+            "Pending question".into(),
+            None,
+        )?;
+        Ok(())
+    })
+    .await?;
+    let socket = config.run_socket.as_ref().ok_or("Run socket")?;
+    let run = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let request_stop = async {
+        let (mut stream, _) = run.accept().await?;
+        let _: Value = serde_json::from_slice(&integrations::read_frame(&mut stream).await?)?;
+        stop.send(true)?;
+        // Keep the connection open with no reply until the monitor cancels its read.
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (observed, stopping) = tokio::time::timeout(Duration::from_millis(1500), async {
+        tokio::join!(
+            monitor_stalls(config.clone(), store.clone(), stopped),
+            request_stop
+        )
+    })
+    .await?;
+    observed?;
+    stopping?;
+    stored(&store, |store| {
+        assert!(stall_notices(store)?.is_empty());
+        store.test_db().execute("UPDATE pools SET data='{'", [])?;
+        Ok(())
+    })
+    .await?;
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    assert!(matches!(
+        monitor_stalls(config, store, stopped).await,
+        Err(Fault::Internal)
+    ));
+    Ok(())
+}
+
+/// Samples a full roster without native communication lookups and sees a resumed execution.
+#[tokio::test]
+async fn chat_stall_requires_terminal_run_status_for_every_member()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let mut args = input(Some("test/codex/route/owner"));
+    args["members"] = json!(vec![spec("implement"); crate::domain::MAX_MEMBERS]);
+    let batch = stored(&store, move |store| state::start(store, parse(args)?, 1002)).await?;
+    install(&store, &batch).await?;
+    let roster = stored(&store, move |store| {
+        crate::store::bindings(store.test_db(), &batch.pool_id)
+    })
+    .await?;
+    let resumed_agent = agent(1);
+    let resumed_seat = roster
+        .iter()
+        .position(|seat| seat.run_id.as_deref() == Some(&resumed_agent))
+        .ok_or("resumed seat")?;
+    assert_eq!(roster.len(), 20);
+    let path = config.run_socket.as_ref().ok_or("Run socket")?;
+    let run = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+
+    for (status, sequence) in [("running", 1), ("succeeded", 2)] {
+        let reply = async {
+            let (mut identity_requests, mut activity_requests) = (0, 0);
+            for _ in 0..roster.len() + 2 {
+                let (mut stream, _) = run.accept().await.map_err(|_| Fault::Unavailable)?;
+                let request: Value =
+                    serde_json::from_slice(&integrations::read_frame(&mut stream).await?)
+                        .map_err(|_| Fault::Internal)?;
+                let result = match request["method"].as_str() {
+                    Some("capabilities") => {
+                        identity_requests += 1;
+                        json!({"schema_version":1,"product":"agent-run","store_id":RUN_STORE})
+                    }
+                    Some("list_agents") => {
+                        activity_requests += 1;
+                        assert_eq!(request["params"]["limit"], 1);
+                        let id = &request["params"]["agent_id"];
+                        let (status, sequence) = if *id == resumed_agent {
+                            (status, sequence)
+                        } else {
+                            ("succeeded", 1)
+                        };
+                        json!({"items":[{"agent_id":id,"sequence":sequence,"status":status,"finished_at":100.5}]})
+                    }
+                    _ => return Err(Fault::Invalid),
+                };
+                write(
+                    &mut stream,
+                    &json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                )
+                .await?;
+            }
+            Ok::<_, Fault>((identity_requests, activity_requests))
+        };
+        let started = std::time::Instant::now();
+        let (activity, replied) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(stall_activity(&config, &roster), reply)
+        })
+        .await?;
+        let (identity_requests, activity_requests) = replied?;
+        assert_eq!((identity_requests, activity_requests), (2, 20));
+        eprintln!(
+            "sampled 20 seats in {} ms with {identity_requests} identity and {activity_requests} activity reads",
+            started.elapsed().as_millis(),
+        );
+        let mut sequences = vec![1; 20];
+        sequences[resumed_seat] = sequence;
+        assert_eq!(
+            activity,
+            Some((sequences, status == "succeeded", Some(100_500)))
+        );
+    }
+    Ok(())
+}
+
+#[path = "chat_add_members_tests.rs"]
+mod add_members;

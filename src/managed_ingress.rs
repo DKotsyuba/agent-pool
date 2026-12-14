@@ -1,10 +1,6 @@
 //! Private Run-reader protocol for Pool terminal outcomes and namespace fences.
 use crate::{
-    config::Config,
-    domain::Fault,
-    managed_run::{RunError, RunPeer},
-    managed_state::Route,
-    store::Store,
+    config::Config, domain::Fault, managed_run::verify_peer, managed_state::Route, store::Store,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,30 +71,8 @@ impl Request {
             .managed_run_reader
             .as_ref()
             .ok_or(Fault::Unauthorized)?;
-        let peer = RunPeer {
-            socket: config.socket_path.clone(),
-            expected_uid: config.expected_uid,
-            executable: reader.executable.clone(),
-            sha256: reader.sha256.clone(),
-            route: Route {
-                component_store_id: String::new(),
-                route_id: String::new(),
-                worker_uid: config.expected_uid,
-            },
-            pool_route: Route {
-                component_store_id: String::new(),
-                route_id: String::new(),
-                worker_uid: config.expected_uid,
-            },
-            bridge_route: Route {
-                component_store_id: String::new(),
-                route_id: String::new(),
-                worker_uid: config.expected_uid,
-            },
-            producer: String::new(),
-            recovery_capabilities: Vec::new(),
-        };
-        crate::managed_run::verify_peer(pid, &peer).map_err(|_: RunError| Fault::Unauthorized)
+        verify_peer(pid, config.expected_uid, &reader.executable, &reader.sha256)
+            .map_err(|_| Fault::Unauthorized)
     }
     /// Dispatches after peer authentication; the selected Store owns all SQL serialization.
     pub fn execute(&self, config: &Config, store: &mut Store) -> Value {
@@ -127,8 +101,8 @@ impl Request {
                         .ok_or(("peer_not_authorized", "none"));
                     grant.and_then(|grant| {
                         let route = Route {
-                            component_store_id: grant.run_store_id.clone(),
-                            route_id: grant.run_route_id.clone(),
+                            component_store_id: grant.route.run_store_id.clone(),
+                            route_id: grant.route.run_route_id.clone(),
                             worker_uid: config.expected_uid,
                         };
                         store
@@ -145,9 +119,9 @@ impl Request {
                 } else if params.expected_store_id != store_id {
                     Err(("recovery_required", "operator"))
                 } else if grant.is_none_or(|grant| {
-                    grant.bridge_store_id != params.bridge_route.component_store_id
-                        || grant.bridge_route_id != params.bridge_route.route_id
-                        || grant.producer != params.producer
+                    grant.route.bridge_store_id != params.bridge_route.component_store_id
+                        || grant.route.bridge_route_id != params.bridge_route.route_id
+                        || grant.route.producer != params.producer
                         || params.bridge_route.worker_uid != config.expected_uid
                 }) {
                     Err(("route_mismatch", "none"))

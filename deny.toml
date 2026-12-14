@@ -23,4 +23,9 @@ unknown-git = "deny"
 required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The shared Bridge SDK is pinned to an exact reviewed commit in Cargo.toml/Cargo.lock.
-allow-git = ["https://github.com/DKotsyuba/agent-bridge"]
+allow-git = [
+    "https://github.com/DKotsyuba/agent-bridge",
+    # Shared display-name, presentation, delivery, fs and xtask crates, pinned
+    # by rev in Cargo.toml/Cargo.lock (stack rule: rev, never tag).
+    "https://github.com/DKotsyuba/agent-mcp-libs",
+]

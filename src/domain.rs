@@ -57,6 +57,10 @@ pub enum Fault {
     VoteChecksUnsupported,
     /// A chat vote needs nonempty evidence within its byte limit.
     VoteEvidence,
+    /// The chat caller joined after the current vote's electorate was frozen.
+    NotInElectorate,
+    /// The added chat seat missed the deadline for confirming its membership.
+    JoinDeadlineElapsed,
     /// The research profile cannot receive Bridge chat notices.
     ChatResearchProfile,
     /// Fresh trusted native identity could not be established.
@@ -1132,6 +1136,9 @@ pub struct PinRecovery {
     /// Original public batch request identifier.
     pub request_key: String,
 }
+/// Committed owner notice whose chat has no destination at the time of the request.
+pub(crate) const OWNER_NOTICE_UNROUTED: &str = "committed; no leader address: nobody will be woken";
+
 /// Mutation receipt remains safe for all participants and exact retries.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {

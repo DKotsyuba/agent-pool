@@ -3,16 +3,66 @@
 version = 4
 
 [[package]]
-name = "agent-pool"
-version = "0.4.3"
+name = "agent-mcp-delivery"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=3781521ad822a8b6a47d5fca264c2ee08ef4ca81#3781521ad822a8b6a47d5fca264c2ee08ef4ca81"
 dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+]
+
+[[package]]
+name = "agent-mcp-fs"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=3781521ad822a8b6a47d5fca264c2ee08ef4ca81#3781521ad822a8b6a47d5fca264c2ee08ef4ca81"
+dependencies = [
+ "getrandom",
+ "rustix",
+]
+
+[[package]]
+name = "agent-mcp-names"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=3781521ad822a8b6a47d5fca264c2ee08ef4ca81#3781521ad822a8b6a47d5fca264c2ee08ef4ca81"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "agent-mcp-presentation"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=3781521ad822a8b6a47d5fca264c2ee08ef4ca81#3781521ad822a8b6a47d5fca264c2ee08ef4ca81"
+dependencies = [
+ "minijinja",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agent-mcp-xtask"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=3781521ad822a8b6a47d5fca264c2ee08ef4ca81#3781521ad822a8b6a47d5fca264c2ee08ef4ca81"
+dependencies = [
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "agent-pool"
+version = "0.5.1"
+dependencies = [
+ "agent-mcp-delivery",
+ "agent-mcp-fs",
+ "agent-mcp-names",
+ "agent-mcp-presentation",
  "bridge-sdk",
  "chrono",
  "clap",
  "ed25519-dalek",
- "family-delivery",
  "fs2",
- "mcp-presentation",
  "minijinja",
  "rmcp",
  "rusqlite",
@@ -118,7 +168,7 @@ dependencies = [
 [[package]]
 name = "bridge-protocol"
 version = "0.9.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=58851e06f64c9fe8e720b68ea4f1131cb847ce44#58851e06f64c9fe8e720b68ea4f1131cb847ce44"
 dependencies = [
  "serde",
  "serde_json",
@@ -128,7 +178,7 @@ dependencies = [
 [[package]]
 name = "bridge-sdk"
 version = "0.9.0"
-source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=86570857b80a3ea9cf383af19afa8bfccd2f6d99#86570857b80a3ea9cf383af19afa8bfccd2f6d99"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=58851e06f64c9fe8e720b68ea4f1131cb847ce44#58851e06f64c9fe8e720b68ea4f1131cb847ce44"
 dependencies = [
  "bridge-protocol",
  "serde",
@@ -381,17 +431,6 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
-name = "family-delivery"
-version = "0.4.3"
-dependencies = [
- "fs2",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
 
 [[package]]
 name = "fastrand"
@@ -667,15 +706,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
-name = "mcp-presentation"
-version = "0.4.3"
-dependencies = [
- "minijinja",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -749,9 +779,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -929,9 +959,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -939,18 +969,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -970,9 +1000,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -983,11 +1013,11 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
-version = "0.6.9"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1189,44 +1219,42 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.8.23"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned",
- "toml_datetime",
- "toml_edit",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
- "serde",
+ "serde_core",
  "serde_spanned",
  "toml_datetime",
- "toml_write",
+ "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
 [[package]]
-name = "toml_write"
-version = "0.1.2"
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -1494,19 +1522,17 @@ dependencies = [
 
 [[package]]
 name = "winnow"
-version = "0.7.15"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.4.3"
+version = "0.5.1"
 dependencies = [
+ "agent-mcp-delivery",
+ "agent-mcp-xtask",
  "clap",
- "family-delivery",
  "semver",
  "serde",
  "serde_json",

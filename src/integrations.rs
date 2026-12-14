@@ -352,6 +352,7 @@ fn verified_actor(
 }
 
 /// Creates publication parameters from the saved notice intent, before capability negotiation.
+/// Ordinary member notices can reach active recipients at their next hook.
 pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
     let Work::Deliver {
         address,
@@ -370,7 +371,12 @@ pub fn publication(effect: &Effect) -> Result<PublishParams, Fault> {
         event_id: effect.effect_id.clone(),
         kind: "agent_pool".into(),
         payload: Payload::new(text.clone()).map_err(|_| Fault::Invalid)?,
-        mode: Mode::Message,
+        mode: if !urgent && (effect.member_id.is_some() || scope.starts_with("agent-pool:member:"))
+        {
+            Mode::Auto
+        } else {
+            Mode::Message
+        },
         policy: Policy::KeepAll,
         metadata: Metadata::new(),
         expires_at_ms: None,
@@ -974,11 +980,14 @@ async fn run_rpc_result<T: serde::de::DeserializeOwned>(
                 return Err(RunFailure::unknown());
             }
             let mut failure = RunFailure::from_response(&error);
-            if method == "resume"
-                && failure.code == "invalid_params"
+            if failure.code == "invalid_params"
                 && error["message"] == "unknown, missing, or incorrectly typed tool argument"
             {
-                failure.code = "unknown_resume_argument";
+                failure.code = match method {
+                    "resume" => "unknown_resume_argument",
+                    "list_agents" => "unknown_agent_filter",
+                    _ => failure.code,
+                };
             }
             if method == "start_batch" && strict_initial_refusal(&frame, request_id) {
                 failure.known_unadmitted = true;
@@ -1844,22 +1853,57 @@ fn validate_batch_receipt(
     Ok(admissions)
 }
 
-/// Sampled generic Run projection; its address is never sufficient authorization.
-#[allow(
-    dead_code,
-    reason = "Diagnostic observation is retained but cannot authorize membership"
-)]
-pub struct RunObservation {
+/// Latest execution facts used by chat monitoring and recovery.
+pub(crate) struct RunActivity {
     /// Positive lineage sequence observed by Run.
     pub sequence: u64,
+    /// Finite safe state; unknown or unsupported never implies completion.
+    pub runtime: &'static str,
+    /// Run's reported execution end time in Unix milliseconds, when available.
+    pub finished_at_ms: Option<u64>,
+    /// Supported terminal failure facts for chat recovery.
+    pub failure: Option<crate::chat_recovery::Failure>,
+}
+
+/// Sampled Run communication routing, which never establishes authorization.
+pub struct RunObservation {
     /// Canonical sampled address when Run reported an observation.
     pub address: Option<String>,
     /// Run explicitly forbids observation for this role.
     pub restricted_role: bool,
-    /// Finite safe state; unknown or unsupported never implies completion.
-    pub runtime: String,
-    /// Supported terminal failure facts for chat recovery.
-    pub(crate) failure: Option<crate::chat_recovery::Failure>,
+    /// Execution facts also available without a communication observation.
+    activity: RunActivity,
+}
+
+/// Reads the exact latest public agent view without asking Run to observe Bridge.
+/// Older Run versions may lack the exact-agent list filter; only explicit unsupported replies
+/// use the existing integration observation.
+pub(crate) async fn observe_run_activity(
+    config: &Config,
+    agent_id: &str,
+) -> Result<RunActivity, Fault> {
+    let result = run_rpc(
+        config,
+        "list_agents",
+        json!({"agent_id":agent_id,"limit":1}),
+    )
+    .await;
+    match result {
+        Ok(page) => {
+            let [agent] = page["items"]
+                .as_array()
+                .ok_or(Fault::Unavailable)?
+                .as_slice()
+            else {
+                return Err(Fault::Unavailable);
+            };
+            parse_run_activity(agent, agent_id, None)
+        }
+        Err(error) if matches!(error.code, "method_not_found" | "unknown_agent_filter") => {
+            Ok(observe_run(config, agent_id, None).await?.activity)
+        }
+        Err(_) => Err(Fault::Unavailable),
+    }
 }
 
 /// Samples the selected Run sequence; this alone does not prove execution or attempt identity.
@@ -1891,15 +1935,10 @@ pub(crate) async fn observe_run(
     )
     .await
     .map_err(|_| Fault::Unavailable)?;
-    if result.get("schema_version").and_then(Value::as_u64) != Some(1)
-        || result.pointer("/agent/agent_id").and_then(Value::as_str) != Some(agent_id)
-        || !result
-            .pointer("/agent/sequence")
-            .and_then(Value::as_u64)
-            .is_some_and(|actual| actual > 0 && sequence.is_none_or(|expected| expected == actual))
-    {
+    if result.get("schema_version").and_then(Value::as_u64) != Some(1) {
         return Err(Fault::Unavailable);
     }
+    let activity = parse_run_activity(&result["agent"], agent_id, sequence)?;
     let communication = result.get("communication").ok_or(Fault::Unavailable)?;
     let address = match communication.get("state").and_then(Value::as_str) {
         Some("observed")
@@ -1959,26 +1998,45 @@ pub(crate) async fn observe_run(
         }
         _ => return Err(Fault::Unavailable),
     };
-    let runtime = match result.pointer("/agent/status").and_then(Value::as_str) {
+    Ok(RunObservation {
+        address,
+        restricted_role: communication["state"] == "unsupported"
+            && communication["reason"] == "restricted_role",
+        activity,
+    })
+}
+
+/// Projects Run activity only after matching the requested lineage and any exact sequence.
+fn parse_run_activity(
+    agent: &Value,
+    agent_id: &str,
+    expected_sequence: Option<u64>,
+) -> Result<RunActivity, Fault> {
+    if agent["agent_id"].as_str() != Some(agent_id) {
+        return Err(Fault::Unavailable);
+    }
+    let sequence = agent["sequence"]
+        .as_u64()
+        .filter(|actual| {
+            *actual > 0 && expected_sequence.is_none_or(|expected| expected == *actual)
+        })
+        .ok_or(Fault::Unavailable)?;
+    let runtime = match agent["status"].as_str() {
         Some("running") => "active",
-        Some("created" | "starting" | "cancelling") => "unknown",
         Some("succeeded") => "succeeded",
         Some("failed" | "timed_out") => "failed",
         Some("lost") => "lost",
         Some("cancelled") => "cancelled",
         _ => "unknown",
-    }
-    .to_owned();
-    let sequence = result
-        .pointer("/agent/sequence")
-        .and_then(Value::as_u64)
-        .ok_or(Fault::Unavailable)?;
-    Ok(RunObservation {
-        address,
-        restricted_role: communication["state"] == "unsupported"
-            && communication["reason"] == "restricted_role",
+    };
+    Ok(RunActivity {
         runtime,
-        failure: crate::chat_recovery::Failure::observed(&result["agent"], sequence),
+        finished_at_ms: agent["finished_at"]
+            .as_f64()
+            .map(|seconds| seconds * 1000.0)
+            .filter(|millis| (1.0..i64::MAX as f64).contains(millis))
+            .map(|millis| millis as u64),
+        failure: crate::chat_recovery::Failure::observed(agent, sequence),
         sequence,
     })
 }
@@ -2100,12 +2158,79 @@ mod tests {
             quota_socket: None,
             quota_peer_uid: None,
             auto_resume: true,
+            stall_threshold_secs: crate::config::default_stall_threshold_secs(),
             notice_ttl_secs: crate::config::default_notice_ttl_secs(),
             managed_run_reader: None,
             observer_socket: None,
             owner_ingress: None,
             managed_run_transport: None,
         }
+    }
+
+    /// Legacy read fallback requires an explicit unsupported reply, never a foreign result.
+    #[tokio::test]
+    async fn activity_read_falls_back_only_for_unsupported_filter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            tempfile::tempdir_in(std::env::var_os("TMPDIR").ok_or("task TMPDIR required")?)?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let uid = std::fs::metadata(directory.path())?.uid();
+        let config = fixture_config(directory.path(), uid);
+        let socket = config.run_socket.as_ref().ok_or("missing socket")?;
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let agent_id = "ag-20261107-010101-0123456789";
+        let serve = async {
+            for (method, body) in [
+                (
+                    "list_agents",
+                    json!({"error":{"code":-32602,"message":"unknown, missing, or incorrectly typed tool argument"}}),
+                ),
+                (
+                    "agent_integration",
+                    json!({"result":{"schema_version":1,
+                    "agent":{"agent_id":agent_id,"sequence":1,"status":"succeeded"},
+                    "communication":{"state":"unknown","reason":"terminal"}}}),
+                ),
+                (
+                    "list_agents",
+                    json!({"result":{"items":[{"agent_id":"foreign","sequence":1,"status":"succeeded"}]}}),
+                ),
+                (
+                    "list_agents",
+                    json!({"error":{"code":-32602,"message":"denied"}}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await?;
+                let request: Value = serde_json::from_slice(&read_frame(&mut stream).await?)?;
+                assert_eq!(request["method"], method);
+                assert_eq!(request["params"]["agent_id"], agent_id);
+                let mut reply = body;
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = request["id"].clone();
+                let mut bytes = serde_json::to_vec(&reply)?;
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let calls = async {
+            let activity = observe_run_activity(&config, agent_id).await?;
+            assert_eq!(activity.runtime, "succeeded");
+            for _ in 0..2 {
+                assert!(matches!(
+                    observe_run_activity(&config, agent_id).await,
+                    Err(Fault::Unavailable)
+                ));
+            }
+            Ok::<_, Fault>(())
+        };
+        let (served, checked) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(serve, calls) })
+                .await?;
+        served?;
+        checked?;
+        Ok(())
     }
 
     /// The status transport preserves exact selectors and rejects duplicate proof fields.
@@ -2596,7 +2721,7 @@ mod tests {
         config.run_socket = Some(socket.into());
         config.run_peer_uid = Some(peer_uid);
         let observation = run_observe(&config, &agent_id, sequence).await?;
-        assert_eq!(observation.runtime, expected);
+        assert_eq!(observation.activity.runtime, expected);
         Ok(())
     }
 

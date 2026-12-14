@@ -52,6 +52,9 @@ pub struct Config {
     /// Globally permit quota-triggered chat seat recovery. Defaults to true.
     #[serde(default = "crate::chat_recovery::enabled_by_default")]
     pub auto_resume: bool,
+    /// Minimum idle time for an automatic chat owner notice, in seconds.
+    #[serde(default = "default_stall_threshold_secs")]
+    pub stall_threshold_secs: u32,
     /// Lifetime of a newly frozen ordinary Bridge publication, in seconds.
     #[serde(default = "default_notice_ttl_secs")]
     pub notice_ttl_secs: u32,
@@ -196,6 +199,42 @@ impl ObserverSocket {
         Ok(())
     }
 }
+/// Run and Bridge identities shared by the managed reader and attempt transport.
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+pub struct ManagedRunRoute {
+    /// Durable Run store identity.
+    pub run_store_id: String,
+    /// Exact configured Run route identity.
+    pub run_route_id: String,
+    /// Durable Bridge store UUID.
+    pub bridge_store_id: String,
+    /// Exact configured Bridge route identity.
+    pub bridge_route_id: String,
+    /// Bridge producer identity pinned on both sides.
+    pub producer: String,
+}
+
+/// Validates an opaque route identifier or producer without rewriting it.
+fn valid_route_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+impl ManagedRunRoute {
+    /// Checks the identifiers once after the configured grants agree on the route.
+    fn validate(&self) -> Result<(), Fault> {
+        if crate::domain::store_id(&self.run_store_id).is_err()
+            || !uuid::Uuid::parse_str(&self.bridge_store_id)
+                .is_ok_and(|id| id.to_string() == self.bridge_store_id)
+            || !valid_route_text(&self.run_route_id)
+            || !valid_route_text(&self.bridge_route_id)
+            || !valid_route_text(&self.producer)
+        {
+            return Err(Fault::Invalid);
+        }
+        Ok(())
+    }
+}
+
 /// Exact same-UID Run reader build and Bridge namespace grant for private P1 reads.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,16 +243,9 @@ pub struct ManagedRunReader {
     pub executable: PathBuf,
     /// Lowercase SHA-256 of the provisioned reader executable.
     pub sha256: String,
-    /// Bridge store UUID whose namespaces this reader may seal.
-    pub bridge_store_id: String,
-    /// Exact configured Bridge route ID.
-    pub bridge_route_id: String,
-    /// Exact configured Bridge producer name.
-    pub producer: String,
-    /// Exact Run store identity whose admission outcomes this reader may query.
-    pub run_store_id: String,
-    /// Exact configured Run route identity.
-    pub run_route_id: String,
+    /// Route authorized for the private reader grant.
+    #[serde(flatten)]
+    pub route: ManagedRunRoute,
 }
 /// Pinned same-UID Run attempt endpoint and cross-service route identities.
 #[derive(Clone, Deserialize)]
@@ -235,18 +267,11 @@ pub struct ManagedRunTransport {
     pub executable: PathBuf,
     /// Lowercase SHA-256 of that broker build.
     pub sha256: String,
-    /// Durable Run store ID.
-    pub run_store_id: String,
-    /// Original Run route ID.
-    pub run_route_id: String,
+    /// Route authorized for the attempt transport.
+    #[serde(flatten)]
+    pub route: ManagedRunRoute,
     /// Pool route ID provisioned in Run.
     pub pool_route_id: String,
-    /// Durable Bridge store UUID.
-    pub bridge_store_id: String,
-    /// Original Bridge route ID.
-    pub bridge_route_id: String,
-    /// Bridge producer identity pinned on both sides.
-    pub producer: String,
     /// Explicitly route owner start, batch and replacement through P3 managed
     /// enrollment; omission keeps the switch off and new enrollment closed.
     #[serde(default)]
@@ -257,6 +282,10 @@ pub struct ManagedRunTransport {
 /// Returns the default 24-hour lifetime of an ordinary Bridge notice.
 pub(crate) const fn default_notice_ttl_secs() -> u32 {
     86_400
+}
+/// Returns the default 20-minute chat stall threshold.
+pub(crate) const fn default_stall_threshold_secs() -> u32 {
+    20 * 60
 }
 impl Config {
     /// Reads a bounded TOML file and rejects relative paths, unknown keys and incomplete grants.
@@ -289,6 +318,7 @@ impl Config {
             }
         }
         if config.notice_ttl_secs == 0
+            || config.stall_threshold_secs == 0
             || config.bridge_producer_id.is_empty()
             || config.bridge_producer_id.len() > 128
             || config.bridge_audience.is_empty()
@@ -314,30 +344,24 @@ impl Config {
         {
             return Err(Fault::Invalid);
         }
-        if let Some(reader) = &config.managed_run_reader {
-            let valid_string = |value: &str| {
-                !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
-            };
-            if !cfg!(target_os = "linux")
-                || !reader.executable.is_absolute()
-                || reader
-                    .executable
+        let valid_path = |path: &Path| {
+            path.is_absolute()
+                && !path
                     .components()
                     .any(|part| matches!(part, std::path::Component::ParentDir))
-                || reader.sha256.len() != 64
-                || !reader
-                    .sha256
+        };
+        let valid_sha256 = |sha256: &str| {
+            sha256.len() == 64
+                && sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                || !uuid::Uuid::parse_str(&reader.bridge_store_id)
-                    .is_ok_and(|id| id.to_string() == reader.bridge_store_id)
-                || !valid_string(&reader.bridge_route_id)
-                || !valid_string(&reader.producer)
-                || crate::domain::store_id(&reader.run_store_id).is_err()
-                || !valid_string(&reader.run_route_id)
-            {
-                return Err(Fault::Invalid);
-            }
+        };
+        if let Some(reader) = &config.managed_run_reader
+            && (!cfg!(target_os = "linux")
+                || !valid_path(&reader.executable)
+                || !valid_sha256(&reader.sha256))
+        {
+            return Err(Fault::Invalid);
         }
         if let Some(transport) = &config.managed_run_transport {
             if transport.egress_enabled {
@@ -376,15 +400,6 @@ impl Config {
             if !transport.enrollment_enabled && transport.managed_role.is_some() {
                 return Err(Fault::Invalid);
             }
-            let valid_string = |value: &str| {
-                !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
-            };
-            let valid_path = |path: &Path| {
-                path.is_absolute()
-                    && !path
-                        .components()
-                        .any(|part| matches!(part, std::path::Component::ParentDir))
-            };
             if !cfg!(target_os = "linux")
                 || !valid_path(&transport.socket)
                 || transport
@@ -392,31 +407,28 @@ impl Config {
                     .file_name()
                     .is_none_or(|name| name != "attempt.sock")
                 || !valid_path(&transport.executable)
-                || transport.sha256.len() != 64
-                || !transport
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                || crate::domain::store_id(&transport.run_store_id).is_err()
-                || !uuid::Uuid::parse_str(&transport.bridge_store_id)
-                    .is_ok_and(|id| id.to_string() == transport.bridge_store_id)
-                || !valid_string(&transport.run_route_id)
-                || !valid_string(&transport.pool_route_id)
-                || !valid_string(&transport.bridge_route_id)
-                || transport.producer != config.bridge_producer_id
+                || !valid_sha256(&transport.sha256)
+                || !valid_route_text(&transport.pool_route_id)
+                || transport.route.producer != config.bridge_producer_id
             {
                 return Err(Fault::Invalid);
             }
         }
-        if let (Some(reader), Some(transport)) =
-            (&config.managed_run_reader, &config.managed_run_transport)
-            && (reader.run_store_id != transport.run_store_id
-                || reader.run_route_id != transport.run_route_id
-                || reader.bridge_store_id != transport.bridge_store_id
-                || reader.bridge_route_id != transport.bridge_route_id
-                || reader.producer != transport.producer)
+        let reader_route = config
+            .managed_run_reader
+            .as_ref()
+            .map(|reader| &reader.route);
+        let transport_route = config
+            .managed_run_transport
+            .as_ref()
+            .map(|transport| &transport.route);
+        if let (Some(reader), Some(transport)) = (reader_route, transport_route)
+            && reader != transport
         {
             return Err(Fault::Invalid);
+        }
+        if let Some(route) = reader_route.or(transport_route) {
+            route.validate()?;
         }
         if let Some(observer) = &config.observer_socket {
             observer.validate(&config.socket_path)?;
@@ -452,17 +464,21 @@ impl Config {
 /// Reads at most `maximum` bytes plus a sentinel; oversized files fail before unbounded allocation.
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, Fault> {
     let file = fs::File::open(path).map_err(|_| Fault::Unavailable)?;
-    let mut bytes = Vec::new();
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Fault::Unavailable)?;
-    if bytes.len() as u64 > maximum {
-        return Err(Fault::Invalid);
-    }
-    Ok(bytes)
+    // The shared read reports only its generic oversize kind; keep `Invalid` for an
+    // oversize file distinct from `Unavailable` for an I/O failure.
+    agent_mcp_fs::read_bounded(file, maximum).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            Fault::Invalid
+        } else {
+            Fault::Unavailable
+        }
+    })
 }
 
 /// Requires an existing nonsymlink owner-only parent directory; never silently chmods user files.
+/// Kept local rather than the shared `agent-mcp-fs` directory policy: that policy compares
+/// the effective UID (Pool checks the configured `uid`), refuses the special mode bits this
+/// check ignores and rejects a symlink in any ancestor of a trusted path.
 pub fn private_parent(path: &Path, uid: u32) -> Result<(), Fault> {
     let parent = path.parent().ok_or(Fault::Invalid)?;
     let metadata = fs::symlink_metadata(parent).map_err(|_| Fault::Unavailable)?;
@@ -687,6 +703,22 @@ pub(crate) fn shared_run_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared bounded read keeps the fault mapping: oversize is `Invalid`, a missing
+    /// or unreadable file is `Unavailable`, and a file exactly at the limit is read.
+    #[test]
+    fn bounded_read_keeps_invalid_and_unavailable_distinct() -> std::io::Result<()> {
+        let directory =
+            tempfile::tempdir_in(std::env::var_os("TMPDIR").ok_or(std::io::ErrorKind::NotFound)?)?;
+        let path = directory.path().join("fact");
+        assert_eq!(read_bounded(&path, 16), Err(Fault::Unavailable), "missing");
+        fs::write(&path, [0_u8; 16])?;
+        assert_eq!(read_bounded(&path, 16), Ok(vec![0_u8; 16]));
+        fs::write(&path, [0_u8; 17])?;
+        assert_eq!(read_bounded(&path, 16), Err(Fault::Invalid), "oversize");
+        assert_eq!(read_bounded(directory.path(), 16), Err(Fault::Unavailable));
+        Ok(())
+    }
 
     /// Route keys must use the same canonical decimal spelling as the authenticated UID.
     #[cfg(target_os = "linux")]
@@ -986,6 +1018,43 @@ producer = "fixture"
                 Config::load(&path)?
                     .managed_run_transport
                     .is_some_and(|value| value.frontend_enabled)
+            );
+        }
+        // A separate reader binary remains valid, but its route must match transport.
+        let separate_reader = reader.replace("/fixture/run", "/fixture/run-reader");
+        fs::write(&path, format!("{base}\n{enabled}\n{separate_reader}"))?;
+        if cfg!(target_os = "linux") {
+            let loaded = Config::load(&path)?;
+            let reader = loaded.managed_run_reader.ok_or("missing reader")?;
+            let transport = loaded.managed_run_transport.ok_or("missing transport")?;
+            assert_ne!(reader.executable, transport.executable);
+            assert!(reader.route == transport.route);
+        }
+        for (original, foreign) in [
+            (
+                "store_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "store_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            ("run-route", "foreign-run-route"),
+            (
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+            ),
+            ("bridge-route", "foreign-bridge-route"),
+            ("producer = \"fixture\"", "producer = \"foreign\""),
+        ] {
+            let foreign_reader = reader.replace(original, foreign);
+            fs::write(&path, format!("{base}\n{enabled}\n{foreign_reader}"))?;
+            assert!(
+                matches!(Config::load(&path), Err(Fault::Invalid)),
+                "{original}"
+            );
+        }
+        for extra in ["unknown_field = true", "run_route_id = \"extra\""] {
+            fs::write(&path, format!("{base}\n{enabled}\n{reader}\n{extra}"))?;
+            assert!(
+                matches!(Config::load(&path), Err(Fault::Invalid)),
+                "{extra}"
             );
         }
         // P3 enrollment fails closed: it needs the managed frontend and an exact

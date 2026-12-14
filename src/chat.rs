@@ -11,7 +11,10 @@ use crate::{
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 
 const VERSION: u32 = 1;
@@ -26,13 +29,14 @@ const MEMBER_TOOLS: [&str; 7] = [
     "pool_propose",
     "pool_vote",
 ];
-const OWNER_TOOLS: [&str; 8] = [
+const OWNER_TOOLS: [&str; 9] = [
     "pool_start",
     "pool_list",
     "pool_get",
     "pool_post",
     "pool_send_member",
     "pool_replace",
+    "pool_add_members",
     "pool_close",
     "pool_completion_get",
 ];
@@ -96,6 +100,15 @@ pub(crate) struct ReplaceSeat {
     pub change: crate::domain::Change,
     pub member_id: String,
     pub member: StartMember,
+}
+
+/// Appends an ordered batch of ordinary Run seats to an existing chat.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddMembers {
+    #[serde(flatten)]
+    pub change: crate::domain::Change,
+    pub members: Vec<StartMember>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +322,11 @@ pub(crate) struct LaunchSeat {
 pub(crate) enum ChatReply {
     #[serde(skip)]
     Existing(Reply),
+    Proposal {
+        #[serde(flatten)]
+        page: Box<crate::domain::View>,
+        not_in_electorate: bool,
+    },
     Overview(Overview),
     Members {
         pool_id: String,
@@ -444,10 +462,23 @@ fn present(result: Result<ChatReply, Fault>, templates: &Templates) -> CallToolR
     match result {
         Ok(ChatReply::Existing(reply)) => crate::tools::present(Ok(reply), templates),
         Ok(reply) => {
-            let is_error = matches!(&reply, ChatReply::Launch { state, .. } if matches!(state.as_str(), "refused" | "cancelled" | "not_launched"));
-            let text = templates.render("chat", &reply).unwrap_or_else(|_| match &reply {
-                ChatReply::Launch { pool_id, revision, state, request_key, old_agent_id, owner_binding_hint, .. } => format!("Pool {pool_id} revision={revision} admission={state}. Request key {request_key}. Read pool_get for current admission. Prior Run ID: {old_agent_id:?}{}", owner_binding_hint.map_or_else(String::new, |hint| format!("\n{hint}"))),
+            let is_error = matches!(&reply, ChatReply::Launch { state, .. } if matches!(state.as_str(), "refused" | "cancelled" | "not_launched" | "admission_expired"));
+            let template = if matches!(reply, ChatReply::Proposal { .. }) {
+                "pool_view"
+            } else {
+                "chat"
+            };
+            let text = templates.render(template, &reply).unwrap_or_else(|_| match &reply {
+                ChatReply::Launch { pool_id, revision, state, request_key, old_agent_id, owner_binding_hint, seats } => {
+                    let ids = seats.iter().map(|seat| seat.id.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("Pool {pool_id} revision={revision} admission={state}. Request key {request_key}. Seat IDs: {ids}. Read pool_get for current admission. Prior Run ID: {old_agent_id:?}{}", owner_binding_hint.map_or_else(String::new, |hint| format!("\n{hint}")))
+                }
                 ChatReply::OwnerBound => "Leader binding saved.".into(),
+                ChatReply::Proposal { page, not_in_electorate } => format!(
+                    "READ COMPLETED pool {} revision={}. Presentation degraded.{}",
+                    page.pool.pool_id, page.pool.revision,
+                    if *not_in_electorate { " Your seat is outside this proposal's frozen electorate." } else { "" },
+                ),
                 _ => "READ COMPLETED; presentation degraded. Repeat the read with the same cursor.".into(),
             });
             text_reply(text, is_error)
@@ -602,22 +633,20 @@ async fn owner_call(
             .await?;
             ChatReply::OwnerBound
         }
-        "pool_start" | "pool_replace" => {
+        "pool_start" | "pool_replace" | "pool_add_members" => {
             let is_start = request.tool == "pool_start";
             let routed_uid = config
                 .owner_ingress
                 .as_ref()
                 .filter(|ingress| ingress.has_route(uid))
                 .map(|_| uid);
-            let batch = stored(store, move |store| {
-                if is_start {
-                    state::start(store, parse(request.arguments)?, uid)
-                } else {
-                    state::replace(store, parse(request.arguments)?)
-                }
-            })
-            .await?;
             stored(store, move |store| {
+                let batch = match request.tool.as_str() {
+                    "pool_start" => state::start(store, parse(request.arguments)?, uid)?,
+                    "pool_replace" => state::replace(store, parse(request.arguments)?)?,
+                    "pool_add_members" => state::add_members(store, parse(request.arguments)?)?,
+                    _ => return Err(Fault::Internal),
+                };
                 state::launch_read(store, &batch, is_start, routed_uid)
             })
             .await?
@@ -640,6 +669,7 @@ pub(crate) async fn reconcile(
     store: &SharedStore,
     cursor: &mut String,
 ) -> Result<(), Fault> {
+    stored(store, state::expire_add_batch).await?;
     if config.run_socket.is_none() {
         return Ok(());
     }
@@ -650,6 +680,11 @@ pub(crate) async fn reconcile(
         return Ok(());
     };
     cursor.clone_from(&batch.id);
+    if let Some(deadline) = batch.admission_deadline_ms
+        && deadline <= state::receipt_clock()?
+    {
+        return Ok(());
+    }
     let run_store = if let Some(identity) = &batch.run_store {
         identity.clone()
     } else {
@@ -662,6 +697,11 @@ pub(crate) async fn reconcile(
     let (id, identity) = (batch.id.clone(), run_store.clone());
     batch = stored(store, move |store| state::fence(store, &id, &identity)).await?;
     if batch.state != "pending" {
+        return Ok(());
+    }
+    if let Some(deadline) = batch.admission_deadline_ms
+        && deadline <= state::receipt_clock()?
+    {
         return Ok(());
     }
     let fence = batch.run_store.as_deref();
@@ -720,7 +760,7 @@ async fn process_state(config: &Config, reply: &mut ChatReply) {
             observations.spawn(async move {
                 (
                     index,
-                    integrations::observe_run(&config, &agent, None).await,
+                    integrations::observe_run_activity(&config, &agent).await,
                 )
             });
         }
@@ -734,7 +774,7 @@ async fn process_state(config: &Config, reply: &mut ChatReply) {
             {
                 "waiting for quota".into()
             } else {
-                observation.runtime
+                observation.runtime.into()
             };
             overview.roster[index].sequence = Some(observation.sequence);
         }
@@ -843,6 +883,138 @@ pub(crate) async fn connect_owner(path: &Path, uid: u32) -> Result<UnixStream, F
         let _ = (path, uid);
         Err(Fault::Unavailable)
     }
+}
+
+/// Cursor and short-lived cooldowns for addressed chats. Only recently sampled chats are retained.
+#[derive(Default)]
+struct StallSchedule {
+    cursor: String,
+    sampled: Vec<(String, Instant)>,
+}
+
+impl StallSchedule {
+    /// Allow a new observation once the chat's cooldown expires.
+    fn sample_due(&mut self, pool_id: &str, now: Instant, spacing: Duration) -> bool {
+        self.sampled
+            .retain(|(_, at)| now.duration_since(*at) < spacing);
+        if self.sampled.iter().any(|(id, _)| id == pool_id) {
+            return false;
+        }
+        self.sampled.push((pool_id.to_owned(), now));
+        true
+    }
+}
+
+/// Rotates every five seconds independently of delivery, limiting repeat reads for sparse chats.
+pub(crate) async fn monitor_stalls(
+    config: Config,
+    store: SharedStore,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Fault> {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let spacing = Duration::from_secs(u64::from(config.stall_threshold_secs.clamp(5, 30)));
+    let mut schedule = StallSchedule::default();
+    while !*stopped.borrow() {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            _ = interval.tick() => check_stall(&config, &store, &mut schedule, spacing, &mut stopped).await?,
+        }
+    }
+    Ok(())
+}
+
+/// Samples one addressed chat, abandoning a read on shutdown before recording a notice.
+async fn check_stall(
+    config: &Config,
+    store: &SharedStore,
+    schedule: &mut StallSchedule,
+    spacing: Duration,
+    stopped: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Fault> {
+    let after = schedule.cursor.clone();
+    let (next, candidate) = stored(store, move |store| state::next_stall(store, &after)).await?;
+    schedule.cursor = next;
+    let Some(candidate) = candidate else {
+        return Ok(());
+    };
+    if !schedule.sample_due(&candidate.pool_id, Instant::now(), spacing) {
+        return Ok(());
+    }
+    let sample = tokio::select! {
+        biased;
+        _ = stopped.changed() => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(2), stall_activity(config, &candidate.roster)) => result,
+    };
+    let Ok(Some((sequences, idle, finished_at_ms))) = sample else {
+        return Ok(());
+    };
+    let threshold = u64::from(config.stall_threshold_secs) * 1000;
+    let now = crate::observer::now()?;
+    stored(store, move |store| {
+        state::record_stall(
+            store,
+            candidate,
+            sequences,
+            idle,
+            finished_at_ms,
+            now,
+            threshold,
+        )
+    })
+    .await
+}
+
+/// Returns fenced sequences, idle state and latest execution end time if all seats report one.
+/// Unknown Run evidence defers the check.
+async fn stall_activity(
+    config: &Config,
+    roster: &[crate::domain::Binding],
+) -> Option<(Vec<u64>, bool, Option<u64>)> {
+    let run_store = integrations::run_store_identity(config).await.ok()?;
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, seat) in roster.iter().enumerate() {
+        let agent = seat.run_id.clone()?;
+        if seat.run_store_id.as_deref() != Some(&run_store) {
+            return None;
+        }
+        let config = config.clone();
+        probes.spawn(async move {
+            (
+                index,
+                integrations::observe_run_activity(&config, &agent).await,
+            )
+        });
+    }
+    let mut sequences = vec![0; roster.len()];
+    let mut idle = true;
+    let mut finished_at_ms = Some(0);
+    while let Some(sample) = probes.join_next().await {
+        let (index, observation) = sample.ok()?;
+        let observation = observation.ok()?;
+        if observation.runtime == "unknown"
+            || roster[index]
+                .run_sequence
+                .is_some_and(|minimum| observation.sequence < minimum)
+        {
+            return None;
+        }
+        sequences[index] = observation.sequence;
+        finished_at_ms = finished_at_ms
+            .zip(observation.finished_at_ms)
+            .map(|(latest, finished)| latest.max(finished));
+        idle &= observation.runtime != "active"
+            && !observation
+                .failure
+                .as_ref()
+                .is_some_and(crate::chat_recovery::Failure::waiting_for_quota);
+    }
+    (integrations::run_store_identity(config).await.ok()? == run_store).then_some((
+        sequences,
+        idle,
+        finished_at_ms,
+    ))
 }
 
 #[cfg(all(test, target_os = "linux"))]

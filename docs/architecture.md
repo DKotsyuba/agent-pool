@@ -11,12 +11,14 @@ its EOF never starts, stops or replaces the resident.
 - `domain.rs` defines strict flat commands, safe public views and private outbox work.
 - `store.rs` owns the single SQLite writer and synchronous transactions. A process
   lifetime file lock excludes a second writer. WAL, full synchronization, foreign
-  keys and schema version 18 are explicit. Future schema versions refuse to open.
-  Schema v1–v17 upgrades transactionally to v18 before use. Schema v17 adds the
-  private Run pin credential table. The v5 replacement
-  and stable-slot migration and v6 inventory revision fence remain in that upgrade.
-  v16 records every non-current incarnation as `removed`; every open then settles
-  closed pools' never-published deliveries (see "Closed pools").
+  keys and schema version 25 are explicit. Future schema versions refuse to open.
+  Schema v1–v24 upgrades transactionally to v25 before use. Schema v17 adds the
+  private Run pin credential table; v18–v25 add Pool Chat v1 metadata, durable
+  notice retry timing, starter UID owner binding, quota auto-resume tracking,
+  notice visibility/digests, stall detection and add-members deadlines. The v5
+  replacement and stable-slot migration and v6 inventory revision fence remain in
+  that upgrade. v16 records every non-current incarnation as `removed`; every open
+  then settles closed pools' never-published deliveries (see "Closed pools").
 - `runtime.rs` supervises bounded frontend connections, one serial effect worker
   and rotating observation batches. Blocking database work never spans provider I/O.
 - `integrations.rs` uses Bridge's public SDK and Run's public NDJSON JSON-RPC API.
@@ -60,6 +62,15 @@ These mappings never appear in participant events, errors, receipts or notificat
 Shared history includes direct and owner messages, while delivery audiences differ:
 posts go to members, direct messages to one member, explicit owner messages to the
 external owner. The sender's tool receipt replaces its own extra wakeup.
+A chat owner message without a bound address is recorded and its receipt reports
+that nobody will be woken. Pool rotates through addressed open chats every five
+seconds, independently of delivery. It limits repeated Run observations of the
+same chat to once every 5–30 seconds based on the configured stall threshold.
+When all seats
+are idle and the latest history event is old enough and is from someone other than
+the owner, Pool queues one automatic owner message with recent member excerpts.
+The `stall_threshold_secs` setting defaults to 1200. The idle episode and notice
+are persisted together so restarting Pool does not repeat the notice.
 For ordinary Run chat starts, owner ingress persists the kernel starter UID in
 schema v20. A matching peer can bind one native session through
 `pool_bind_owner_v1` using the configured Bridge host and UID-scoped harness
@@ -221,6 +232,8 @@ owner; ordinary conversation and consensus do not subscribe the owner to deliver
 One open proposal freezes result, criteria and confirmed membership/assignments.
 An explicit replacement at the current revision archives the prior open proposal
 and its votes as stale, then requires fresh votes on the new result and criteria.
+In ordinary chats, adding and onboarding seats keeps an open proposal and its
+original electorate intact.
 Only those members vote. Pools created without `acceptance` retain the original
 single-evidence vote contract. Passing `acceptance` enables immutable structured
 criteria; an empty array selects `[{"id":"goal","text":"The stated goal is met."}]`.
@@ -231,8 +244,8 @@ exactly one check for every criterion. Each check has `criterion_id`, `status`
 16384 bytes. Missing, extra, duplicate or invalid checks are rejected before a
 write. A complete vote with an unmet check is recorded but does not count toward
 agreement. Block may omit checks and revoke must omit them. Unanimous valid ready
-votes accept a decision. Membership/assignment changes stale an open
-proposal; accepted decisions are independently archived and immutable. No vote,
+votes accept a decision. Other membership and assignment changes stale an open
+proposal. Accepted decisions are independently archived and immutable. No vote,
 completion or observation closes a pool automatically.
 
 The current roster is limited to 20 pending/confirmed members. Names, roles and tasks
@@ -303,7 +316,7 @@ For live follow, resume separately from the highest event ID initially observed.
 
 ## Qualification and deployment
 
-Qualification is `verified` for `x86_64-unknown-linux-gnu` on the host `dobi` only
+Qualification is `verified` for `x86_64-unknown-linux-gnu` on one qualified host only
 (see the 0.1.0 changelog for the evidence); `aarch64-apple-darwin` remains a
 candidate target without qualification. Managed attempt binding requires Run, Pool,
 the Bridge worker and the agents to run under one UID; multi-UID is not supported.
@@ -406,14 +419,14 @@ has no credential: the kernel-reported peer UID (`SO_PEERCRED`) must be in
 ```toml
 [observer_socket]
 path = "/run/agent-pool/observer.sock"
-gid = 986              # numeric group given to the socket; the resident must belong to it
+gid = 1000             # numeric group given to the socket; the resident must belong to it
 mode = 0o660           # optional; 0o660 (default) or 0o600
-allowed_uids = [1000]  # 1 to 32 peer UIDs; nothing else is admitted
+allowed_uids = [1001]  # 1 to 32 peer UIDs; nothing else is admitted
 ```
 
 The immediate directory must already exist, be owned by `expected_uid` or root,
 deny group and other write and deny other access (for example 0750
-`agent-mcp:agent-run`). Pool never creates or changes it. At start the resident
+`service-user:run-group`). Pool never creates or changes it. At start the resident
 refuses a live socket or a non-socket entry at the path (`conflict`), removes a
 stale socket owned by `expected_uid` only after connection refusal, binds, sets
 the group and mode, and verifies owner, group, mode, inode and directory identity
@@ -458,7 +471,7 @@ responses omit `pin_recovery`. The authenticated owner observer and owner
 `pool_get` show those inputs when the original public admission can be verified.
 
 A client may speak this NDJSON protocol directly, or run
-`agent-pool observe --socket /run/agent-pool/observer.sock --server-uid 1003`,
+`agent-pool observe --socket /run/agent-pool/observer.sock --server-uid <resident-uid>`,
 which reads the request from stdin and writes one envelope line like
 `observe --config`, without any config or credential. `--socket` requires
 `--server-uid` and excludes `--config`. Before writing, the client applies the
@@ -541,7 +554,7 @@ roll back its revision, so this is not anti-rollback or a cross-service snapshot
 
 ### Formal completion ledger (P3-C) and completion_record_v1
 
-Owner decisions C1–C4 are final: settlement is automatic in the resident (no
+Settlement is automatic in the resident (no
 owner-finalize operation), the owner notice does not gate completion, completion
 is final, and each saga has its own protected Ed25519 release key. Automatic
 settlement is enabled only when both `run_socket` and the managed consensus
@@ -621,7 +634,7 @@ temporary files inside the store's own directory while preserving keys of all
 unreleased sagas. Ed25519 signing keys and transient seeds are zeroized on drop. The
 record preserves Run's exact status timestamp text.
 
-C3: once a record exists, update, add, start, batch, replace, cancel
+Once a record exists, update, add, start, batch, replace, cancel
 replacement, assignment change, remove, join, propose and vote return `closed`;
 the text states that the pool is completed, not explicitly closed (internally a
 distinct `completed` refusal).
@@ -646,8 +659,18 @@ completion ID, record version, digest, algorithm and section; cursors bind the
 digest and section and a foreign, stale or out-of-range cursor fails. Content
 slices are at most 16384 bytes at UTF-8 boundaries with exact field, offset,
 total length and SHA-256; an absent snapshot has no slice, an empty one has one
-empty slice. No key, key reference, signature or path appears. The complete wire
-and canonical vectors are in the Completion section of `contracts/pool-p1-wire.md`.
+empty slice. No key, key reference, signature, secret, worker token or local
+path appears in owner projections, logs, cursors or model-visible text. The
+complete wire and canonical vectors live in the cross-repo family contract
+`contracts/pool-p1-wire.md` (Completion section).
+
+Remaining trust-model and lifecycle limits: anti-rollback anchoring, key
+rotation, audit export and record deletion policy are not implemented. A plain
+integrity digest detects alteration only within the local trust model and is not
+proof of authorship or rollback resistance. Records and verifying evidence stay
+retained for as long as the pool is counted completed; releasing a Run hold or
+history pin allows external Run pruning without making historical Run facts
+retrievable or deleting the Pool record.
 
 ### Managed attempt binding (P-context and P1)
 
@@ -657,7 +680,7 @@ producer. Its private `_managed_intent_outcome_v1` and
 `_managed_namespace_seal_v1` calls verify the connected kernel peer and loaded
 executable before accessing the Store. A namespace seal fences later local work;
 it reports `draining` until tracked abort and settlement recovery is durable.
-The exact proposed wire is in the shared `contracts/pool-p1-wire.md`.
+The exact wire is defined in the cross-repo family contract `contracts/pool-p1-wire.md`.
 
 Pool verifies every pinned Pool or Run peer on Linux before it sends or
 accepts any bytes, following errata E13/E14 of the attempt-binding
@@ -726,7 +749,7 @@ Claude uses the raw `mcp__{server}__{command_name}`; Codex uses
 or that makes any Codex tool name longer than 128 bytes, because Codex would
 trim it or substitute a hash. Bridge verifies the same mapping and Pool checks
 the same association. Installed provider hook behavior remains subject to
-separate dobi qualification.
+separate native qualification.
 
 For a managed call the frontend prepares the original B1 context. The resident
 persists the pinned routes and original key, then asks Run for rootless ingress
@@ -1161,8 +1184,8 @@ delivery are separate facts. Inventory orders by pool ID; archive orders by
 retained proposal insertion sequence; other sections preserve existing cursor
 semantics. Pages observe current state independently; mutable offset sections
 require the revision fence on continuation.
-Store schema v15 has no historical timestamps: `source_timestamp:null` and
-coverage text disclose that absence. Complete encoded envelopes including the
+The current store schema does not populate historical source timestamps on
+observer pages: `source_timestamp:null` and coverage text disclose that absence. Complete encoded envelopes including the
 newline are capped at 1 MiB; oversized results fail explicitly without partial
 publication or silently advancing a cursor. Resident exchanges use the existing
 finite transport timeout; stdin waits for EOF without an execution deadline.
@@ -1199,9 +1222,13 @@ the relay. A retired seat cannot read or write even on an exact retry, and
 closing a pool revokes all seats. Direct history is restricted to the sender,
 recipient and authorized owners. Owner messages are visible to their sender and
 authorized owners. The durable outbox publishes member notices through Bridge.
-New chat seats store a stable display name derived from the pool ID and member
-ID, with the Run profile as their role. Existing seats and managed pools keep
-their stored names. Message notices use the journal author ID to look up the
+Display names come from the shared `agent-mcp-names` crate, the one naming
+system for the stack. A new chat seat shows a provisional name derived from its
+member ID until Run admits it. Its first installed admission renames it to the
+generated name of the Run lineage-root agent ID, the same name Run and Hub show
+for that agent, with the Run profile as its role; Pool does not read Run display
+names, so the generated form is used. An identical receipt replay never renames.
+Seats admitted before and managed pools keep their stored names. Message notices use the journal author ID to look up the
 sender's name and role. In chat and managed pools, `pool_send_member` accepts an
 exact current member ID or a unique exact roster name in `member_id`. Delivery
 and history use the resolved ID. Recipient errors list the matching current IDs.
@@ -1219,8 +1246,10 @@ continues to route member-to-owner messages and agreement notices.
 Public producer notices request urgency for direct leader-to-member messages,
 targeted assignment changes and instructions to finish after closure,
 replacement, removal or chat completion. Free-form peer messages and
-informational notices use ordinary delivery. Pool saves the requested urgency
-with the notice, selects urgent publication only when authenticated Bridge
+informational notices use ordinary delivery. Ordinary member notices use
+Bridge `auto` delivery to reach active members at their next hook or wake idle
+members. Owner notices and notices requesting urgency use `message`.
+Pool saves the requested urgency with the notice, selects urgent publication only when authenticated Bridge
 capabilities advertise `publish_urgent`, and freezes the negotiated publication
 before its first send. Retries and status lookups use the frozen identity.
 New ordinary public Bridge publications expire `notice_ttl_secs` seconds after
@@ -1308,6 +1337,22 @@ event in the same transaction. A sole seat qualifies on proposal opening. A comp
 The agreement records member consensus and Run continues to report process
 outcomes separately. Observer `completion_get` with section `header` returns the
 agreement for its exact ID; managed records retain their existing format.
+
+An authorized owner can call `pool_add_members` to append an ordered batch of
+fresh Run seats to an open, incomplete chat. It shares the 20-seat bound,
+single pending batch, Run store fence and onboarding flow of chat start and
+replacement. The batch kind uses value 2 in the existing integer
+`chat_batches.is_start` column. Existing start and replacement rows keep their
+original meaning. New seats appear at reservation. Each actual join is shared
+in history and queued for joined peers and the pool's bound owner address.
+Late owner binding replays all membership notices alongside the bounded
+ordinary backlog. Schema v25 stores ten-minute deadlines for admission and
+then for join, and gives in-progress v24 additions a fresh deadline at upgrade.
+In an open, incomplete chat the resident retires refused or expired additions
+and retires admitted seats that miss the join deadline.
+If the frozen voters finish their agreement during admission, receipt-only
+recovery continues and a late confirmed seat receives the completion notice.
+See [Add members to an existing chat pool](add-members.md).
 
 ### Frontend catalog freshness
 
