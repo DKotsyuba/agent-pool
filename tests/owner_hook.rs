@@ -128,72 +128,17 @@ async fn owner_hook_nonmatching_events_emit_no_stdout() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Creates a disposable socket directory whose protected ancestors accept owner ingress.
+/// Runs one synthetic owner-socket exchange and returns the received request and hook output.
 #[cfg(target_os = "linux")]
-fn protected_socket() -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>>
-{
-    use std::os::unix::fs::PermissionsExt;
-    // Prefer the explicit test root and the per-user runtime directory over a
-    // shared TMPDIR, whose ancestors may be group-writable or foreign-owned.
-    let base = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.is_dir())
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let directory = tempfile::Builder::new()
-        .prefix("ap-hook-")
-        .tempdir_in(base)?;
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
-    let socket = directory.path().join("owner.sock");
-    Ok((directory, socket))
-}
-
-/// Reads one newline-delimited JSON frame from the hook client.
-#[cfg(target_os = "linux")]
-async fn read_hook_request(
-    stream: &mut tokio::net::UnixStream,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    use tokio::io::AsyncReadExt;
-    let mut frame = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        let count = stream.read(&mut buffer).await?;
-        if count == 0 {
-            return Err("hook request ended before newline".into());
-        }
-        frame.extend_from_slice(&buffer[..count]);
-        if let Some(end) = frame.iter().position(|byte| *byte == b'\n') {
-            if end + 1 != frame.len() {
-                return Err("hook sent more than one frame".into());
-            }
-            return Ok(serde_json::from_slice(&frame[..end])?);
-        }
-    }
-}
-
-/// Answers one synthetic owner bind request with the supplied single reply frame.
-#[cfg(target_os = "linux")]
-async fn serve_bind_reply(
-    listener: tokio::net::UnixListener,
+async fn synthetic_bind(
     reply: &'static [u8],
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    use tokio::io::AsyncWriteExt;
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
-    let request = read_hook_request(&mut stream).await?;
-    stream.write_all(reply).await?;
-    Ok(request)
-}
-
-/// A matched synthetic receipt binds through the owner socket with exact empty stdout and stderr.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(serde_json::Value, std::process::Output), Box<dyn std::error::Error>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let (directory, socket) = protected_socket()?;
+    let directory =
+        tempfile::tempdir_in(std::env::var_os("TMPDIR").ok_or("task TMPDIR required")?)?;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
     let uid = std::fs::metadata(directory.path())?.uid();
+    let socket = directory.path().join("owner.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     let pool = "00000000-0000-4000-8000-000000000001";
@@ -204,28 +149,59 @@ async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std:
         "tool_response":{"pool_id":pool}
     })
     .to_string();
-    let server = serve_bind_reply(
-        listener,
-        b"{\"content\":[{\"type\":\"text\",\"text\":\"Leader binding saved.\"}],\"isError\":false}\n",
-    );
+    let server = async {
+        let (mut stream, _) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        let request = read_hook_request(&mut stream).await?;
+        stream.write_all(reply).await?;
+        Ok::<_, Box<dyn std::error::Error>>(request)
+    };
     let client = run_bind(&socket, uid, receipt.as_bytes());
     let (server_result, output_result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(server, client)
     })
     .await?;
-    let request = server_result?;
+    Ok((server_result?, output_result?))
+}
+
+/// Reads one newline-delimited JSON frame bounded to the product's 1 MiB frame cap.
+#[cfg(target_os = "linux")]
+async fn read_hook_request(
+    stream: &mut tokio::net::UnixStream,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    const MAX_FRAME: u64 = 1_048_576;
+    let mut reader = BufReader::new(stream.take(MAX_FRAME));
+    let mut frame = Vec::new();
+    let read = reader.read_until(b'\n', &mut frame).await?;
+    if read == 0 || frame.last() != Some(&b'\n') {
+        return Err("hook request lacks one bounded frame".into());
+    }
+    if !reader.buffer().is_empty() {
+        return Err("hook sent more than one frame".into());
+    }
+    Ok(serde_json::from_slice(&frame[..frame.len() - 1])?)
+}
+
+/// A matched synthetic receipt binds through the owner socket with exact empty stdout and stderr.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std::error::Error>> {
+    let (request, output) = synthetic_bind(
+        b"{\"content\":[{\"type\":\"text\",\"text\":\"Leader binding saved.\"}],\"isError\":false}\n",
+    )
+    .await?;
     assert_eq!(
         request,
         json!({
             "tool":"pool_bind_owner_v1",
             "arguments":{
-                "pool_id":pool,
+                "pool_id":"00000000-0000-4000-8000-000000000001",
                 "harness":"codex",
                 "session_id":"synthetic-session"
             }
         })
     );
-    let output = output_result?;
     assert!(output.status.success());
     assert_eq!(output.stdout, b"");
     assert_eq!(output.stderr, b"");
@@ -236,32 +212,15 @@ async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std:
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn owner_hook_resident_refusal_emits_no_stdout() -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let (directory, socket) = protected_socket()?;
-    let uid = std::fs::metadata(directory.path())?.uid();
-    let listener = tokio::net::UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let pool = "00000000-0000-4000-8000-000000000001";
-    let receipt = json!({
-        "hook_event_name":"PostToolUse",
-        "tool_name":"mcp__agent-pool__pool_start",
-        "session_id":"synthetic-session",
-        "tool_response":{"pool_id":pool}
-    })
-    .to_string();
-    let server = serve_bind_reply(
-        listener,
+    let (request, output) = synthetic_bind(
         b"{\"content\":[{\"type\":\"text\",\"text\":\"private-reply-canary\"}],\"isError\":true}\n",
-    );
-    let client = run_bind(&socket, uid, receipt.as_bytes());
-    let (server_result, output_result) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(server, client)
-    })
+    )
     .await?;
-    let request = server_result?;
     assert_eq!(request["tool"], "pool_bind_owner_v1");
-    assert_eq!(request["arguments"]["pool_id"], pool);
-    let output = output_result?;
+    assert_eq!(
+        request["arguments"]["pool_id"],
+        "00000000-0000-4000-8000-000000000001"
+    );
     assert!(output.status.success());
     assert_eq!(output.stdout, b"");
     assert_eq!(
