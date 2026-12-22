@@ -129,10 +129,12 @@ async fn owner_hook_nonmatching_events_emit_no_stdout() -> Result<(), Box<dyn st
 }
 
 /// Runs one synthetic owner-socket exchange and returns the received request and hook output.
+/// Under a parent directory others can replace (hosted CI runners have one), the hook must
+/// refuse the socket silently on stdout; that is asserted here and `None` is returned.
 #[cfg(target_os = "linux")]
 async fn synthetic_bind(
     reply: &'static [u8],
-) -> Result<(serde_json::Value, std::process::Output), Box<dyn std::error::Error>> {
+) -> Result<Option<(serde_json::Value, std::process::Output)>, Box<dyn std::error::Error>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let directory =
         tempfile::tempdir_in(std::env::var_os("TMPDIR").ok_or("task TMPDIR required")?)?;
@@ -149,6 +151,21 @@ async fn synthetic_bind(
         "tool_response":{"pool_id":pool}
     })
     .to_string();
+    let trusted = directory.path().ancestors().skip(1).all(|ancestor| {
+        std::fs::symlink_metadata(ancestor).is_ok_and(|meta| {
+            meta.is_dir() && [0, uid].contains(&meta.uid()) && meta.mode() & 0o022 == 0
+        })
+    });
+    if !trusted {
+        let output = run_bind(&socket, uid, receipt.as_bytes()).await?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"");
+        assert_eq!(
+            output.stderr,
+            b"agent-pool: owner binding could not be confirmed\n"
+        );
+        return Ok(None);
+    }
     let server = async {
         let (mut stream, _) =
             tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
@@ -161,7 +178,7 @@ async fn synthetic_bind(
         tokio::join!(server, client)
     })
     .await?;
-    Ok((server_result?, output_result?))
+    Ok(Some((server_result?, output_result?)))
 }
 
 /// Reads one newline-delimited JSON frame bounded to the product's 1 MiB frame cap.
@@ -187,10 +204,13 @@ async fn read_hook_request(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std::error::Error>> {
-    let (request, output) = synthetic_bind(
+    let Some((request, output)) = synthetic_bind(
         b"{\"content\":[{\"type\":\"text\",\"text\":\"Leader binding saved.\"}],\"isError\":false}\n",
     )
-    .await?;
+    .await?
+    else {
+        return Ok(());
+    };
     assert_eq!(
         request,
         json!({
@@ -212,10 +232,13 @@ async fn owner_hook_matched_binding_emits_no_stdout() -> Result<(), Box<dyn std:
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn owner_hook_resident_refusal_emits_no_stdout() -> Result<(), Box<dyn std::error::Error>> {
-    let (request, output) = synthetic_bind(
+    let Some((request, output)) = synthetic_bind(
         b"{\"content\":[{\"type\":\"text\",\"text\":\"private-reply-canary\"}],\"isError\":true}\n",
     )
-    .await?;
+    .await?
+    else {
+        return Ok(());
+    };
     assert_eq!(request["tool"], "pool_bind_owner_v1");
     assert_eq!(
         request["arguments"]["pool_id"],
