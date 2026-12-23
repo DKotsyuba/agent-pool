@@ -41,6 +41,7 @@ Set `TMPDIR`, `TMP`, `TEMP`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` to 
   - Focused suites: `cargo xtask test protocol`, `cargo xtask test delivery`, `cargo xtask test presentation`
 - **Full non-mutating gate**: `cargo xtask check`
   - Runs `standard check`, `cargo fmt --all --check`, `cargo clippy --frozen --workspace --all-targets -- -D warnings`, `cargo nextest run --frozen --workspace --no-fail-fast`, `cargo doc --frozen --workspace --all-features --no-deps` (`RUSTDOCFLAGS="-D warnings"`), and `contract check` against `schemas/tools.json` and `schemas/owner-tools.json`.
+  - `standard check` also runs `xtask/check-bridge-only.sh`, which refuses tracked code that writes text into an agent session without Agent Bridge; reviewed exceptions live in `bridge-only.allow`.
   - Requires `cargo-nextest`; set `XTASK_TEST_TMPFS=0` to keep test temporaries off tmpfs.
 - **Supply-chain check**: `cargo deny --locked check` (configured in `deny.toml`).
 - **Contract and tool scaffolding**:

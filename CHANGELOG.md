@@ -5,6 +5,9 @@
 - Clarified that Bridge decides when a Pool notice enters a running worker turn,
   that Pool never writes into a worker session, and that order between a Pool
   message and a Run instruction is not guaranteed.
+- `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
+  refuses tracked code that writes text into an agent session without Agent
+  Bridge.
 
 ## 0.5.1
 
