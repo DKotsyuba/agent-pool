@@ -1294,6 +1294,13 @@ held by Bridge for over ten minutes. The journal remains readable
 by authorized callers throughout. Bridge custody or an observed address alone
 does not prove a new turn began.
 
+Bridge alone decides when and how a published notice reaches a worker, including
+whether it enters an active turn; Pool publishes durable notices and never writes
+into a worker session. Pool keeps its own notices for one seat in submission order
+by not publishing the next until the previous send has started, but it does not
+coordinate with Agent Run, so order between a Pool message and a Run instruction
+such as a steer is not guaranteed.
+
 The resident observes the latest Run execution for current, admitted seats in
 open chats. It records each supported terminal failure once per seat and
 execution sequence. Notices wake the unique running `pool-leader` or `leader`
