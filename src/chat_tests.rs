@@ -1164,6 +1164,714 @@ async fn frozen_notices(
     .await
 }
 
+/// Single-seat chat pool with an installed Run admission for focused notice tests.
+async fn single_seat(store: &SharedStore) -> Result<(state::ChatBatch, String), Fault> {
+    let mut args = input(None);
+    args["members"] = json!([spec("implement")]);
+    let batch = stored(store, move |store| state::start(store, parse(args)?, 1002)).await?;
+    let seat = batch.jobs.first().ok_or(Fault::Internal)?.member_id.clone();
+    install(store, &batch).await?;
+    Ok((batch, seat))
+}
+
+/// Runs one owner tool against the shared store without rendering its reply.
+async fn owner_stored(
+    store: &SharedStore,
+    tool: &'static str,
+    arguments: Value,
+) -> Result<(), Fault> {
+    stored(store, move |store| {
+        state::owner_call(store, tool, arguments)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Extracts the direct native destination from a captured Bridge publication.
+fn published_address(params: &bridge_sdk::bridge_protocol::PublishParams) -> Result<&str, Fault> {
+    match &params.destination {
+        bridge_sdk::bridge_protocol::Destination::Address { address } => Ok(address),
+        _ => Err(Fault::Internal),
+    }
+}
+
+/// Synthetic Run operator peer: reports each agent running at its mapped address.
+struct FakeRun {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<(), Fault>>,
+}
+
+impl FakeRun {
+    async fn start(
+        config: &Config,
+        addresses: Vec<(String, String)>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = config
+            .run_socket
+            .as_ref()
+            .ok_or("fixture Run socket")?
+            .clone();
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let (mut stream, _) = accepted.map_err(|_| Fault::Unavailable)?;
+                        let request: Value = serde_json::from_slice(
+                            &integrations::read_frame(&mut stream).await?,
+                        )
+                        .map_err(|_| Fault::Internal)?;
+                        let result = match request["method"].as_str() {
+                            Some("capabilities") => json!({
+                                "schema_version": 1,
+                                "product": "agent-run",
+                                "store_id": RUN_STORE
+                            }),
+                            Some("agent_integration") => {
+                                let agent_id = request["params"]["agent_id"]
+                                    .as_str()
+                                    .ok_or(Fault::Invalid)?;
+                                let address = addresses
+                                    .iter()
+                                    .find(|(id, _)| id == agent_id)
+                                    .map(|(_, address)| address.clone())
+                                    .ok_or(Fault::Invalid)?;
+                                json!({
+                                    "schema_version": 1,
+                                    "agent": {
+                                        "agent_id": agent_id,
+                                        "sequence": 1,
+                                        "status": "running"
+                                    },
+                                    "communication": {
+                                        "state": "observed",
+                                        "address": address,
+                                        "sampled_at_ms": 1
+                                    }
+                                })
+                            }
+                            _ => return Err(Fault::Invalid),
+                        };
+                        write(
+                            &mut stream,
+                            &json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                        )
+                        .await?;
+                    }
+                }
+            }
+        });
+        Ok(Self { stop, task })
+    }
+
+    async fn stop(self) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = self.stop.send(true);
+        self.task.await??;
+        Ok(())
+    }
+}
+
+/// Minimal authenticated Bridge peer retaining raw publish frames for exact comparisons.
+struct FakeBridge {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<(), Fault>>,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl FakeBridge {
+    async fn start(
+        config: &Config,
+        urgent_supported: bool,
+        lost_replies: &[usize],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use bridge_sdk::bridge_protocol::*;
+        use tokio::io::AsyncWriteExt;
+        let registration = UnixListener::bind(&config.bridge_registration_socket)?;
+        let core = UnixListener::bind(&config.bridge_core_socket)?;
+        for path in [
+            &config.bridge_registration_socket,
+            &config.bridge_core_socket,
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::write(&config.bridge_credential_file, "fixture-producer-key")?;
+        fs::set_permissions(
+            &config.bridge_credential_file,
+            fs::Permissions::from_mode(0o600),
+        )?;
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&frames);
+        let lost_replies = lost_replies.to_vec();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut published = 0usize;
+            let mut seen_events: Vec<String> = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            return Ok(());
+                        }
+                    }
+                    accepted = registration.accept() => {
+                        let (mut socket, _) = accepted.map_err(|_| Fault::Unavailable)?;
+                        let raw = integrations::read_frame(&mut socket).await?;
+                        let request = decode_request(&raw).map_err(|_| Fault::Internal)?;
+                        let request_id = request.request_id;
+                        match request.operation {
+                            Operation::Capabilities(_) => {}
+                            _ => return Err(Fault::Invalid),
+                        }
+                        let operations = if urgent_supported {
+                            vec!["publish", URGENT_PUBLICATION_CAPABILITY]
+                        } else {
+                            vec!["publish"]
+                        };
+                        let caps: Capabilities = serde_json::from_value(json!({
+                            "api_version":1,"supported_versions":[1],"operations":operations,
+                            "evidence_variants":[],"native_contracts":[],"modes":[],"policies":[],"reply_policies":[],
+                            "limits":{"registration_request_bytes":4096,"core_request_bytes":4096,
+                                "response_bytes":4096,"payload_bytes":2048,"metadata_entries":0,
+                                "rendered_manifest_bytes":4096,"open_routes":0,"assertions":0},
+                            "grant":{"allowed_modes":[],"allowed_policies":[],"allowed_kinds":[],
+                                "reply_policies":[],"direct_address":true,"native_scopes":[]},
+                            "features":{"consume_assertion":false,"delivery_scopes":true,"host_observations":false},
+                            "retention":{"durable_keys":true,"closed_tombstones":true,"credential_independent_identity":true}
+                        }))
+                        .map_err(|_| Fault::Internal)?;
+                        let mut reply = encode_response(&Response::ok(
+                            request_id,
+                            OperationResult::Capabilities(caps),
+                        ))
+                        .map_err(|_| Fault::Internal)?;
+                        reply.push(b'\n');
+                        socket.write_all(&reply).await.map_err(|_| Fault::Unavailable)?;
+                    }
+                    accepted = core.accept() => {
+                        let (mut socket, _) = accepted.map_err(|_| Fault::Unavailable)?;
+                        let raw = integrations::read_frame(&mut socket).await?;
+                        recorded.lock().map_err(|_| Fault::Internal)?.push(raw.clone());
+                        let request = decode_request(&raw).map_err(|_| Fault::Internal)?;
+                        let request_id = request.request_id;
+                        let (urgent_operation, params) = match request.operation {
+                            Operation::Publish(params) => (false, params),
+                            Operation::PublishUrgent(params) => (true, params),
+                            _ => return Err(Fault::Invalid),
+                        };
+                        let attempt = published;
+                        published += 1;
+                        let replayed = seen_events.iter().any(|event| event == &params.event_id);
+                        if !replayed {
+                            seen_events.push(params.event_id.clone());
+                        }
+                        if lost_replies.contains(&attempt) {
+                            // Custody was recorded, but the connection ended before the reply.
+                            drop(socket);
+                            continue;
+                        }
+                        let Destination::Address { address } = &params.destination else {
+                            return Err(Fault::Invalid);
+                        };
+                        let receipt = EventReceipt {
+                            producer: "fixture".into(),
+                            intent_hash: publication_intent_fingerprint(&params)
+                                .map_err(|_| Fault::Internal)?,
+                            event_id: params.event_id.clone(),
+                            envelope_hash: "0".repeat(64),
+                            accepted_at_ms: 1,
+                            acceptance_seq: u64::try_from(attempt + 1)
+                                .map_err(|_| Fault::Internal)?,
+                            destination: FrozenDestination {
+                                address: address.clone(),
+                                route_key: None,
+                                caller_scope: None,
+                                destination_scope: None,
+                            },
+                        };
+                        let result = PublishResult { receipt, replayed };
+                        let result = if urgent_operation {
+                            OperationResult::PublishUrgent(result)
+                        } else {
+                            OperationResult::Publish(result)
+                        };
+                        let mut reply = encode_response(&Response::ok(request_id, result))
+                            .map_err(|_| Fault::Internal)?;
+                        reply.push(b'\n');
+                        socket.write_all(&reply).await.map_err(|_| Fault::Unavailable)?;
+                    }
+                }
+            }
+        });
+        Ok(Self { stop, task, frames })
+    }
+
+    async fn stop(self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let _ = self.stop.send(true);
+        self.task.await??;
+        let frames = self.frames.lock().map_err(|_| Fault::Internal)?.clone();
+        Ok(frames)
+    }
+}
+
+/// Urgent and ordinary notices to a running member keep their own urgency and seat scope.
+#[tokio::test]
+async fn chat_urgent_and_normal_notices_publish_once_with_expected_routing()
+-> Result<(), Box<dyn std::error::Error>> {
+    use bridge_sdk::bridge_protocol::{Mode, Operation};
+    let (_root, config, store) = fixture()?;
+    let (batch, seat) = single_seat(&store).await?;
+    let pid = batch.pool_id.clone();
+    let busy = "test/codex/route/busy";
+    let run = FakeRun::start(&config, vec![(agent(0), busy.into())]).await?;
+    let bridge = FakeBridge::start(&config, true, &[]).await?;
+    owner_stored(
+        &store,
+        "pool_send_member",
+        json!({"pool_id":pid,"expected_revision":1,"request_key":"urgent",
+            "member_id":seat,"body":"urgent request"}),
+    )
+    .await?;
+    owner_stored(
+        &store,
+        "pool_post",
+        json!({"pool_id":pid,"expected_revision":2,"request_key":"normal",
+            "body":"normal report"}),
+    )
+    .await?;
+    let mut first = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(first.len(), 1, "one member notice is unpublished at a time");
+    let urgent = first.pop().ok_or(Fault::Internal)?;
+    let urgent_id = urgent.effect_id.clone();
+    crate::runtime::effect(&store, &config, urgent, false).await?;
+    let mut second = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(second.len(), 1);
+    let normal = second.pop().ok_or(Fault::Internal)?;
+    let normal_id = normal.effect_id.clone();
+    crate::runtime::effect(&store, &config, normal, false).await?;
+    let frames = bridge.stop().await?;
+    run.stop().await?;
+    assert_eq!(frames.len(), 2);
+    let requests = frames
+        .iter()
+        .map(|frame| {
+            bridge_sdk::bridge_protocol::decode_request(frame).map_err(|_| Fault::Internal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let scope = format!("agent-pool:member:{seat}");
+    let Operation::PublishUrgent(urgent) = &requests[0].operation else {
+        return Err("expected publish_urgent".into());
+    };
+    assert_eq!(urgent.event_id, urgent_id);
+    assert!(urgent.urgent);
+    assert_eq!(urgent.mode, Mode::Message);
+    assert_eq!(urgent.kind, "agent_pool");
+    assert_eq!(published_address(urgent)?, busy);
+    assert_eq!(urgent.delivery_scope_key.as_deref(), Some(scope.as_str()));
+    assert_eq!(urgent.expires_at_ms, None);
+    assert!(urgent.payload.as_str().contains("urgent request"));
+    let Operation::Publish(normal) = &requests[1].operation else {
+        return Err("expected publish".into());
+    };
+    assert_eq!(normal.event_id, normal_id);
+    assert!(!normal.urgent);
+    assert_eq!(normal.mode, Mode::Auto);
+    assert_eq!(normal.kind, "agent_pool");
+    assert_eq!(published_address(normal)?, busy);
+    assert_eq!(normal.delivery_scope_key.as_deref(), Some(scope.as_str()));
+    assert!(normal.expires_at_ms.is_some());
+    assert!(normal.payload.as_str().contains("normal report"));
+    stored(&store, move |store| {
+        for id in [urgent_id, normal_id] {
+            let state: String = store.test_db().query_row(
+                "SELECT state FROM effects WHERE id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(state, "custody");
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// A lost publication reply replays the identical frozen urgent event and scope.
+#[tokio::test]
+async fn chat_lost_publication_reply_repeats_identical_urgent_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    use bridge_sdk::bridge_protocol::Operation;
+    let (_root, config, store) = fixture()?;
+    let (batch, seat) = single_seat(&store).await?;
+    let pid = batch.pool_id.clone();
+    let run = FakeRun::start(&config, vec![(agent(0), "test/codex/route/busy".into())]).await?;
+    let bridge = FakeBridge::start(&config, true, &[0]).await?;
+    owner_stored(
+        &store,
+        "pool_send_member",
+        json!({"pool_id":pid,"expected_revision":1,"request_key":"urgent",
+            "member_id":seat,"body":"retry me"}),
+    )
+    .await?;
+    let mut due = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(due.len(), 1);
+    let notice = due.pop().ok_or(Fault::Internal)?;
+    let id = notice.effect_id.clone();
+    crate::runtime::effect(&store, &config, notice, false).await?;
+    let checked = id.clone();
+    stored(&store, move |store| {
+        let (state, pending, started): (String, i64, i64) = store.test_db().query_row(
+            "SELECT e.state,n.pending,n.send_started FROM effects e
+             JOIN chat_notice_targets n ON n.effect=e.id WHERE e.id=?1",
+            [&checked],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((state.as_str(), pending, started), ("unknown", 1, 1));
+        store.test_db().execute(
+            "UPDATE chat_notice_targets SET next_resolve_ms=0 WHERE effect=?1",
+            [&checked],
+        )?;
+        Ok(())
+    })
+    .await?;
+    let mut retry = stored(&store, |store| state::due_notices(store, 0, 8)).await?;
+    assert_eq!(retry.len(), 1);
+    let notice = retry.pop().ok_or(Fault::Internal)?;
+    assert_eq!(notice.effect_id, id);
+    crate::runtime::effect(&store, &config, notice, false).await?;
+    let frames = bridge.stop().await?;
+    run.stop().await?;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0], frames[1]);
+    let requests = frames
+        .iter()
+        .map(|frame| {
+            bridge_sdk::bridge_protocol::decode_request(frame).map_err(|_| Fault::Internal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (Operation::PublishUrgent(first_params), Operation::PublishUrgent(second_params)) =
+        (&requests[0].operation, &requests[1].operation)
+    else {
+        return Err("expected identical publish_urgent operations".into());
+    };
+    assert_eq!(first_params, second_params);
+    assert_eq!(first_params.event_id, id);
+    assert!(first_params.urgent);
+    assert_eq!(
+        first_params.delivery_scope_key.as_deref(),
+        Some(format!("agent-pool:member:{seat}").as_str())
+    );
+    stored(&store, move |store| {
+        let state: String =
+            store
+                .test_db()
+                .query_row("SELECT state FROM effects WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(state, "custody");
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// A replaced seat receives only its membership-ending notice, never later posts.
+#[tokio::test]
+async fn chat_replaced_seat_receives_no_later_messages() -> Result<(), Box<dyn std::error::Error>> {
+    use bridge_sdk::bridge_protocol::Operation;
+    let (_root, config, store) = fixture()?;
+    let (batch, old_seat) = single_seat(&store).await?;
+    let pid = batch.pool_id.clone();
+    let old_address = "test/codex/route/old";
+    let new_address = "test/codex/route/new";
+    let run = FakeRun::start(
+        &config,
+        vec![
+            (agent(0), old_address.into()),
+            (agent(1), new_address.into()),
+        ],
+    )
+    .await?;
+    let bridge = FakeBridge::start(&config, true, &[]).await?;
+    let replacement = stored(&store, {
+        let pid = pid.clone();
+        let old_seat = old_seat.clone();
+        move |store| {
+            state::replace(
+                store,
+                parse(
+                    json!({"pool_id":pid,"expected_revision":1,"request_key":"replace",
+                    "member_id":old_seat,"member":spec("implement")}),
+                )?,
+            )
+        }
+    })
+    .await?;
+    let new_seat = replacement
+        .jobs
+        .first()
+        .ok_or(Fault::Internal)?
+        .member_id
+        .clone();
+    assert_ne!(new_seat, old_seat);
+    stored(&store, {
+        let id = replacement.id.clone();
+        move |store| {
+            let batch = state::fence(store, &id, RUN_STORE)?;
+            state::admitted(
+                store,
+                &batch,
+                vec![integrations::BatchAdmission {
+                    agent_id: agent(1),
+                    sequence: 2,
+                    execution_ref: execution(1),
+                    pin_id: None,
+                    release_token: None,
+                }],
+            )
+        }
+    })
+    .await?;
+    owner_stored(
+        &store,
+        "pool_post",
+        json!({"pool_id":pid,"expected_revision":2,"request_key":"after-replace",
+            "body":"after replacement"}),
+    )
+    .await?;
+    let due = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(due.len(), 2);
+    for notice in due {
+        crate::runtime::effect(&store, &config, notice, false).await?;
+    }
+    owner_stored(
+        &store,
+        "pool_post",
+        json!({"pool_id":pid,"expected_revision":3,"request_key":"later",
+            "body":"later message"}),
+    )
+    .await?;
+    let mut due = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(due.len(), 1);
+    let later = due.pop().ok_or(Fault::Internal)?;
+    let later_member: String = stored(&store, {
+        let effect = later.effect_id.clone();
+        move |store| {
+            Ok(store.test_db().query_row(
+                "SELECT member FROM chat_notice_targets WHERE effect=?1",
+                [&effect],
+                |row| row.get(0),
+            )?)
+        }
+    })
+    .await?;
+    assert_eq!(later_member, new_seat);
+    crate::runtime::effect(&store, &config, later, false).await?;
+    let direct = stored(&store, {
+        let pid = pid.clone();
+        let old_seat = old_seat.clone();
+        move |store| {
+            state::owner_call(
+                store,
+                "pool_send_member",
+                json!({"pool_id":pid,"expected_revision":4,"request_key":"old-direct",
+                    "member_id":old_seat,"body":"still here"}),
+            )
+        }
+    })
+    .await;
+    assert!(matches!(direct, Err(Fault::Recipient { .. })));
+    let frames = bridge.stop().await?;
+    run.stop().await?;
+    assert_eq!(frames.len(), 3);
+    let mut old_publications = Vec::new();
+    let mut new_publications = Vec::new();
+    for frame in &frames {
+        let request =
+            bridge_sdk::bridge_protocol::decode_request(frame).map_err(|_| Fault::Internal)?;
+        let params = match request.operation {
+            Operation::Publish(params) | Operation::PublishUrgent(params) => params,
+            _ => return Err("unexpected Bridge operation".into()),
+        };
+        let destination = published_address(&params)?.to_owned();
+        if destination == old_address {
+            old_publications.push(params);
+        } else if destination == new_address {
+            new_publications.push(params);
+        } else {
+            return Err("unexpected destination".into());
+        }
+    }
+    let old_scope = format!("agent-pool:member:{old_seat}");
+    let new_scope = format!("agent-pool:member:{new_seat}");
+    assert_eq!(old_publications.len(), 1);
+    assert!(old_publications[0].urgent);
+    assert!(
+        old_publications[0]
+            .payload
+            .as_str()
+            .contains("Your seat was replaced")
+    );
+    assert_eq!(
+        old_publications[0].delivery_scope_key.as_deref(),
+        Some(old_scope.as_str())
+    );
+    assert_eq!(new_publications.len(), 2);
+    assert!(
+        new_publications[0]
+            .payload
+            .as_str()
+            .contains("after replacement")
+    );
+    assert!(
+        new_publications[1]
+            .payload
+            .as_str()
+            .contains("later message")
+    );
+    assert!(
+        new_publications
+            .iter()
+            .all(|params| { params.delivery_scope_key.as_deref() == Some(new_scope.as_str()) })
+    );
+    Ok(())
+}
+
+/// A closed pool sends its close notice once and refuses further member publications.
+#[tokio::test]
+async fn chat_closed_seat_receives_no_publication_after_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_root, config, store) = fixture()?;
+    let (batch, seat) = single_seat(&store).await?;
+    let pid = batch.pool_id.clone();
+    let address = "test/codex/route/closed";
+    let run = FakeRun::start(&config, vec![(agent(0), address.into())]).await?;
+    let bridge = FakeBridge::start(&config, true, &[]).await?;
+    owner_stored(
+        &store,
+        "pool_close",
+        json!({"pool_id":pid,"expected_revision":1,"request_key":"close"}),
+    )
+    .await?;
+    let mut due = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(due.len(), 1);
+    let close = due.pop().ok_or(Fault::Internal)?;
+    crate::runtime::effect(&store, &config, close, false).await?;
+    for (tool, arguments) in [
+        (
+            "pool_post",
+            json!({"pool_id":pid,"expected_revision":2,"request_key":"after-close",
+                "body":"after close"}),
+        ),
+        (
+            "pool_send_member",
+            json!({"pool_id":pid,"expected_revision":2,"request_key":"direct-after-close",
+                "member_id":seat,"body":"after close"}),
+        ),
+    ] {
+        let refused = stored(&store, {
+            let arguments = arguments.clone();
+            move |store| state::owner_call(store, tool, arguments)
+        })
+        .await;
+        assert!(matches!(refused, Err(Fault::Closed)));
+    }
+    assert!(
+        stored(&store, |store| state::due_notices(store, 8, 8))
+            .await?
+            .is_empty()
+    );
+    let frames = bridge.stop().await?;
+    run.stop().await?;
+    assert_eq!(frames.len(), 1);
+    let request =
+        bridge_sdk::bridge_protocol::decode_request(&frames[0]).map_err(|_| Fault::Internal)?;
+    let bridge_sdk::bridge_protocol::Operation::PublishUrgent(params) = request.operation else {
+        return Err("expected publish_urgent".into());
+    };
+    assert!(params.urgent);
+    assert_eq!(published_address(&params)?, address);
+    assert!(params.payload.as_str().contains("Pool closed"));
+    assert_eq!(
+        params.delivery_scope_key.as_deref(),
+        Some(format!("agent-pool:member:{seat}").as_str())
+    );
+    Ok(())
+}
+
+/// Pool publishes two queued notices to one member in journal order.
+#[tokio::test]
+async fn chat_notices_to_one_member_publish_in_journal_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use bridge_sdk::bridge_protocol::Operation;
+    let (_root, config, store) = fixture()?;
+    let (batch, seat) = single_seat(&store).await?;
+    let pid = batch.pool_id.clone();
+    let run = FakeRun::start(&config, vec![(agent(0), "test/codex/route/ordered".into())]).await?;
+    let bridge = FakeBridge::start(&config, true, &[]).await?;
+    owner_stored(
+        &store,
+        "pool_post",
+        json!({"pool_id":pid,"expected_revision":1,"request_key":"first",
+            "body":"first ordinary"}),
+    )
+    .await?;
+    owner_stored(
+        &store,
+        "pool_send_member",
+        json!({"pool_id":pid,"expected_revision":2,"request_key":"second",
+            "member_id":seat,"body":"later urgent"}),
+    )
+    .await?;
+    let mut first = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(first.len(), 1);
+    let first_notice = first.pop().ok_or(Fault::Internal)?;
+    let crate::domain::Work::Deliver { text, .. } = &first_notice.work else {
+        return Err("delivery notice".into());
+    };
+    assert!(text.contains("first ordinary"));
+    crate::runtime::effect(&store, &config, first_notice, false).await?;
+    let mut second = stored(&store, |store| state::due_notices(store, 8, 0)).await?;
+    assert_eq!(second.len(), 1);
+    let second_notice = second.pop().ok_or(Fault::Internal)?;
+    let crate::domain::Work::Deliver { text, .. } = &second_notice.work else {
+        return Err("delivery notice".into());
+    };
+    assert!(text.contains("later urgent"));
+    crate::runtime::effect(&store, &config, second_notice, false).await?;
+    let frames = bridge.stop().await?;
+    run.stop().await?;
+    assert_eq!(frames.len(), 2);
+    let requests = frames
+        .iter()
+        .map(|frame| {
+            bridge_sdk::bridge_protocol::decode_request(frame).map_err(|_| Fault::Internal)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let Operation::Publish(first) = &requests[0].operation else {
+        return Err("expected first ordinary publication".into());
+    };
+    assert!(!first.urgent);
+    assert!(first.payload.as_str().contains("first ordinary"));
+    let Operation::PublishUrgent(second) = &requests[1].operation else {
+        return Err("expected later urgent publication".into());
+    };
+    assert!(second.urgent);
+    assert!(second.payload.as_str().contains("later urgent"));
+    let scope = format!("agent-pool:member:{seat}");
+    assert_eq!(first.delivery_scope_key.as_deref(), Some(scope.as_str()));
+    assert_eq!(second.delivery_scope_key.as_deref(), Some(scope.as_str()));
+    Ok(())
+}
+
 /// A crash before the first write and a lost acknowledgement both replay the exact publication.
 #[tokio::test]
 async fn chat_replays_frozen_publish_after_restart() -> Result<(), Box<dyn std::error::Error>> {

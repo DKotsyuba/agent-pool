@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Clarified that Bridge decides when a Pool notice enters a running worker turn,
+  that Pool never writes into a worker session, and that order between a Pool
+  message and a Run instruction is not guaranteed.
+
 ## 0.5.1
 
 ### Changed
