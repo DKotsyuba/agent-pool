@@ -475,7 +475,7 @@ fn valid_item(item: &StatusItem) -> bool {
             }
         }
     }
-    if (item.success_commit == SuccessCommit::Recorded
+    let contradicts = (item.success_commit == SuccessCommit::Recorded
         && item.terminal_outcome != Some(RawStatus::Succeeded))
         || (item.success_commit == SuccessCommit::NotSucceeded
             && !item
@@ -483,11 +483,8 @@ fn valid_item(item: &StatusItem) -> bool {
                 .is_some_and(|status| status != RawStatus::Succeeded))
         || (item.cleanup.state != CleanupState::Unknown && item.coverage != Coverage::Complete)
         || (item.cleanup.state == CleanupState::Confirmed && item.lineage_terminal != Some(true))
-        || (item.cleanup.state == CleanupState::Pending && item.lineage_terminal.is_none())
-    {
-        return false;
-    }
-    true
+        || (item.cleanup.state == CleanupState::Pending && item.lineage_terminal.is_none());
+    !contradicts
 }
 
 /// Ensures multiple selectors cannot give incompatible facts for one snapshot.
