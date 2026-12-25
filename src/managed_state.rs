@@ -2519,6 +2519,7 @@ pub(crate) fn seal_namespace(
     clippy::expect_used,
     reason = "Isolated synthetic SQLite and authority fixtures"
 )]
+#[allow(clippy::items_after_test_module, reason = "existing file layout")]
 pub(crate) mod tests {
     use super::*;
     use crate::{
@@ -9289,16 +9290,12 @@ fn could_accept(
         let required: std::collections::BTreeSet<_> = criteria.iter().map(|c| &c.id).collect();
         let supplied: std::collections::BTreeSet<_> =
             vote.checks.iter().map(|c| &c.criterion_id).collect();
-        if required != supplied
-            || supplied.len() != vote.checks.len()
-            || vote
+        required == supplied
+            && supplied.len() == vote.checks.len()
+            && vote
                 .checks
                 .iter()
-                .any(|c| c.status != crate::domain::CheckStatus::Met)
-        {
-            return false;
-        }
-        true
+                .all(|c| c.status == crate::domain::CheckStatus::Met)
     } else {
         if !vote.checks.is_empty() {
             return false;

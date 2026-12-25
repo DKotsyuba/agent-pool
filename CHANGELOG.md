@@ -8,6 +8,9 @@
 - `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
   refuses tracked code that writes text into an agent session without Agent
   Bridge.
+- Rust 1.101.0 builds and checks the project. New dependency releases are resolved only
+  after they are a week old. Unused dependencies fail the lint check. Release
+  binaries no longer contain build machine paths.
 
 ## 0.5.1
 

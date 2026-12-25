@@ -44,7 +44,7 @@ Verify the installed binary without live credentials:
 
 ### From source
 
-Building requires the pinned Rust toolchain in [rust-toolchain.toml](../rust-toolchain.toml) (`1.98.1`) and `cargo-nextest` for the full gate. Set project-specific `TMPDIR`, `TMP`, `TEMP`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` before running checks:
+Building requires the pinned Rust toolchain in [rust-toolchain.toml](../rust-toolchain.toml) (`1.101.0`) and `cargo-nextest` for the full gate. Set project-specific `TMPDIR`, `TMP`, `TEMP`, `CARGO_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR` before running checks:
 
 ```sh
 cargo xtask prepare
